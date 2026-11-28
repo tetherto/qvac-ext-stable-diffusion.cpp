@@ -8,11 +8,14 @@ Run each mode in a separate process to limit peak memory.
 `chunk` exports the Neural Engine model: one chunk per process, FP16 with the
 residual-stream rescale, per-head attention and palettized weights, compiled to
 <output>/chunk<k>.mlmodelc. sd-cli takes the folder with --coreml-diffusion.
+With --sizes, each chunk holds one function per image size (flux_<W>x<H>), all
+sharing one copy of the weights; sd-cli picks the one matching -W/-H.
 """
 
 import argparse
 import gc
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -99,7 +102,7 @@ def rescale_for_fp16(model, stream, swiglu, torch):
 
 
 def load_official_model(source, weights, dtype, device, torch, safe_fp16=False, rescale=None,
-                        split_attention_heads=False, load_only=None):
+                        split_attention_heads=False, load_only=None, layer_norm_rmsnorm=False):
     try:
         from safetensors import safe_open
     except ImportError as exc:
@@ -155,6 +158,52 @@ def load_official_model(source, weights, dtype, device, torch, safe_fp16=False, 
     flux2_model.causal_attn_fn = no_reference_attention
     flux2_model.EmbedND.forward = compact_embed_nd
     flux2_model.apply_rope = compact_apply_rope
+
+    # A single-stream block's linear1 makes one [tokens, 27648] tensor. At 1024x1024 (4608 tokens) the Neural
+    # Engine compiler rejects every program holding it (ANECCompile() FAILED), so compute its q/k/v, MLP gate
+    # and MLP up parts as three linears and apply the SwiGLU to the separate halves; the values are the same.
+    # Its QK-norm and RoPE also run on the text and image tokens separately, as in the double-stream blocks:
+    # over all 4608 tokens at once the Neural Engine runs them on the CPU instead (a layer_norm and two
+    # slices per block), and moving q and k off the Neural Engine and back makes each step about 3x slower.
+    # Both act on each token alone, so the split gives the same values.
+    def split_single_forward(self, x, pe, mod, num_txt_tokens, num_ref_tokens):
+        if num_ref_tokens != 0:
+            raise ValueError("the Core ML exporter supports text-to-image without references")
+        mod_shift, mod_scale, mod_gate = mod
+        x_mod = (1 + mod_scale) * self.pre_norm(x) + mod_shift
+        w, width, hidden = self.linear1.weight, 3 * self.hidden_size, self.mlp_hidden_dim
+        qkv = torch.nn.functional.linear(x_mod, w[:width])
+        gate = torch.nn.functional.linear(x_mod, w[width:width + hidden])
+        up = torch.nn.functional.linear(x_mod, w[width + hidden:])
+        B, L, _ = qkv.shape
+        q, k, v = qkv.reshape(B, L, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
+        parts = []
+        for tokens in (slice(0, num_txt_tokens), slice(num_txt_tokens, L)):
+            q_part, k_part = self.norm(q[:, :, tokens], k[:, :, tokens], v)
+            parts.append(flux2_model.apply_rope(q_part, k_part, pe[:, :, tokens]))
+        q = torch.cat((parts[0][0], parts[1][0]), 2)
+        k = torch.cat((parts[0][1], parts[1][1]), 2)
+        attn = flux2_model.causal_attn_fn(q, k, v, num_txt_tokens, 0)
+        return self._out(x, attn, (gate, up), mod_gate), {}
+
+    def single_mlp(self, mlp):
+        gate, up = mlp
+        return self.mlp_act.gate_fn(gate) * up
+
+    def split_single_out(self, x, attn, mlp, mod_gate):
+        return x + mod_gate * self.linear2(torch.cat((attn, single_mlp(self, mlp)), 2))
+
+    flux2_model.SingleStreamBlock.forward_kv_extract = split_single_forward
+    flux2_model.SingleStreamBlock._out = split_single_out
+    if layer_norm_rmsnorm:
+        # QK-norm computed as LayerNorm of [x, -x] (mean 0, variance mean(x^2)), the same function. The
+        # official form (square, mean, rsqrt) returns wrong values on an M4's Neural Engine (normalized error
+        # about 0.5 on q and k); M2 Neural Engines, GPUs and CPUs compute both forms correctly.
+        def layer_norm_rms(self, x):
+            y = torch.nn.functional.layer_norm(torch.cat((x, -x), -1), (2 * x.shape[-1],), eps=1e-6)
+            return y[..., : x.shape[-1]].to(x.dtype) * self.scale
+
+        flux2_model.RMSNorm.forward = layer_norm_rms
     original_timestep_embedding = flux2_model.timestep_embedding
 
     def precise_timestep_embedding(t, *args, **kwargs):
@@ -182,7 +231,7 @@ def load_official_model(source, weights, dtype, device, torch, safe_fp16=False, 
             return img, txt
 
         def single_out(self, x, attn, mlp, mod_gate):
-            output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
+            output = self.linear2(torch.cat((attn, single_mlp(self, mlp)), 2))
             return x.float() + mod_gate.float() * output.float()
 
         flux2_model.DoubleStreamBlock._apply_residuals = double_residuals
@@ -266,11 +315,11 @@ def chunk_weight_filter(lo, hi):
 def chunk_io(lo, hi):
     """Input and output names of the chunk for blocks [lo, hi).
 
-    A boundary inside the double blocks passes img_<k> and txt_<k>; one after them passes
-    hidden_<k>. The first chunk also returns vec, which every later chunk takes.
+    A boundary inside the double blocks passes img_<k> and txt_<k>; one at or after their end passes
+    the joined hidden_<k>. The first chunk also returns vec, which every later chunk takes.
     """
     def edge(k):
-        return [f"img_{k}", f"txt_{k}"] if k <= DOUBLE_BLOCKS else [f"hidden_{k}"]
+        return [f"img_{k}", f"txt_{k}"] if k < DOUBLE_BLOCKS else [f"hidden_{k}"]
 
     inputs = ["latent", "timesteps", "context"] if lo == 0 else edge(lo) + ["vec"]
     outputs = ["output"] if hi == TOTAL_BLOCKS else edge(hi) + (["vec"] if lo == 0 else [])
@@ -309,10 +358,12 @@ def make_chunk(model, lo, hi, height, width, text_tokens, torch):
                 for block in m.double_blocks[lo:min(hi, DOUBLE_BLOCKS)]:
                     img, txt, _ = block.forward_kv_extract(img, txt, pe_x, pe_ctx, mod_img, mod_txt,
                                                            num_ref_tokens=0)
-                if hi <= DOUBLE_BLOCKS:
+                if hi < DOUBLE_BLOCKS:
                     return (img, txt, vec) if lo == 0 else (img, txt)
                 state = (torch.cat((txt, img), dim=1),)
             x = state[0]
+            if hi == DOUBLE_BLOCKS:
+                return (x, vec) if lo == 0 else x
             pe = torch.cat((pe_ctx, pe_x), dim=2)
             mod, _ = m.single_stream_modulation(vec)
             for block in m.single_blocks[max(lo, DOUBLE_BLOCKS) - DOUBLE_BLOCKS:hi - DOUBLE_BLOCKS]:
@@ -459,6 +510,77 @@ def watch_first_nonfinite(model, torch):
     return cleanup
 
 
+PALETTIZE = """
+import shutil, sys
+import coremltools as ct
+package, bits, workers = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+config = ct.optimize.coreml.OptimizationConfig(ct.optimize.coreml.OpPalettizerConfig(
+    mode="kmeans", nbits=bits, weight_threshold=2048, num_kmeans_workers=workers))
+model = ct.optimize.coreml.palettize_weights(ct.models.MLModel(package, skip_model_load=True), config)
+shutil.rmtree(package)
+model.save(package)
+"""
+
+
+def parse_sizes(text):
+    """[(width, height), ...] from "512x512,1024x1024"."""
+    sizes = []
+    for item in text.split(","):
+        try:
+            width, height = (int(v) for v in item.lower().split("x"))
+        except ValueError:
+            raise ValueError(f"{item!r} is not WIDTHxHEIGHT") from None
+        if width <= 0 or height <= 0 or width % 16 or height % 16:
+            raise ValueError(f"{item}: width and height must be positive multiples of 16")
+        sizes.append((width, height))
+    if len(set(sizes)) != len(sizes):
+        raise ValueError("a size is listed twice")
+    return sizes
+
+
+def function_name(width, height):
+    return f"flux_{width}x{height}"
+
+
+def save_multifunction(parts, out, ct):
+    """Merges single-function packages {name: path} into one multifunction package that stores shared weights once.
+
+    coremltools' save_multifunction reloads every part with the iOS 18 op set and writes every function in it,
+    which breaks the iOS 17 palette ops (constexpr_lut_to_dense takes different inputs in each). Loading each
+    part with its own op set and writing each function in the op set it was built with keeps them valid; iOS 18
+    op set models have failed to load on the Neural Engine, so the chunks are not rebuilt with it.
+    """
+    import coremltools.converters.mil.backend.mil.load as backend
+    import coremltools.models.utils as utils
+
+    original_load, original_convert = utils._milproto_to_pymil, backend.MILProtoExporter.convert_function
+
+    class OwnOpsetLoader:
+        def __getattr__(self, name):
+            return getattr(original_load, name)
+
+        @staticmethod
+        def load(spec, specification_version, weights_dir):
+            return original_load.load(spec, spec.specificationVersion, weights_dir)
+
+    def convert_function(self, function, opset):
+        return original_convert(self, function, backend._OPSET.get(function.opset_version, opset))
+
+    desc = ct.utils.MultiFunctionDescriptor()
+    for name, path in parts.items():
+        desc.add_function(str(path), src_function_name="main", target_function_name=name)
+    desc.default_function_name = next(iter(parts))
+    utils._milproto_to_pymil, backend.MILProtoExporter.convert_function = OwnOpsetLoader(), convert_function
+    try:
+        ct.utils.save_multifunction(desc, str(out))
+    finally:
+        utils._milproto_to_pymil, backend.MILProtoExporter.convert_function = original_load, original_convert
+
+
+def package_bytes(path):
+    return sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file())
+
+
 def export_chunk(args, parser, rescale, latent_shape, timestep_shape, context_shape, np, torch):
     import shutil
 
@@ -466,6 +588,10 @@ def export_chunk(args, parser, rescale, latent_shape, timestep_shape, context_sh
         chunks = chunk_bounds(int(c) for c in args.cuts.split(","))
     except ValueError as exc:
         parser.error(f"--cuts: {exc}")
+    try:
+        sizes = parse_sizes(args.sizes) if args.sizes else [(latent_shape[3] * 16, latent_shape[2] * 16)]
+    except ValueError as exc:
+        parser.error(f"--sizes: {exc}")
     if not args.chunk or not 1 <= args.chunk <= len(chunks):
         parser.error(f"--chunk must be between 1 and {len(chunks)}")
     if not args.source or not args.weights or not args.weights.is_file() or not args.output:
@@ -476,61 +602,89 @@ def export_chunk(args, parser, rescale, latent_shape, timestep_shape, context_sh
     import coremltools as ct
 
     lo, hi = chunks[args.chunk - 1]
-    height, width, text_tokens = latent_shape[2], latent_shape[3], context_shape[2]
+    text_tokens = context_shape[2]
     print(f"Chunk {args.chunk} of {len(chunks)}: blocks {lo}-{hi - 1}; loading its weights", flush=True)
     started = time.perf_counter()
     model = load_official_model(args.source, args.weights.resolve(), torch.float16, "cpu", torch,
                                 rescale=rescale, split_attention_heads=not args.fused_attention,
-                                load_only=chunk_weight_filter(lo, hi))
-    module = make_chunk(model, lo, hi, height, width, text_tokens, torch)
+                                load_only=chunk_weight_filter(lo, hi),
+                                layer_norm_rmsnorm=not args.official_rmsnorm)
     in_names, out_names = chunk_io(lo, hi)
     hidden = model.hidden_size
-    shapes = {"latent": latent_shape, "timesteps": timestep_shape, "context": context_shape,
-              "img": (1, height * width, hidden), "txt": (1, text_tokens, hidden),
-              "hidden": (1, text_tokens + height * width, hidden), "vec": (1, hidden)}
-
-    def shape(name):
-        return shapes[name] if name in shapes else shapes[name.split("_")[0]]
-
+    fixture = {}
     if lo == 0:
-        example = tuple(torch.from_numpy(read_fixture_array(args.fixture.resolve(), validate_capture(
-            args.fixture.resolve()), name, np).copy()) for name in in_names)
-    else:
-        example = tuple(torch.zeros(*shape(name), dtype=torch.float16) for name in in_names)
-    with torch.inference_mode():
-        traced = torch.jit.trace(module, example, strict=False, check_trace=False)
-    # Engine inputs and the final output are FP32; tensors between chunks stay FP16.
-    inputs = [ct.TensorType(name=name, shape=tuple(shape(name)),
-                            dtype=np.float32 if lo == 0 else np.float16) for name in in_names]
-    outputs = [ct.TensorType(name=name, dtype=np.float32 if name == "output" else np.float16) for name in out_names]
-    target = ct.target.macOS14  # iOS 17 op set: iOS 18 op set models have failed to load on the Neural Engine
-    fp32_ops = set()
-    if lo == 0:
-        program = ct.convert(traced, convert_to="milinternal", inputs=inputs, minimum_deployment_target=target)
-        fp32_ops = timestep_only_ops(program, "timesteps")
-        del program
-    converted = ct.convert(
-        traced, convert_to="mlprogram", inputs=inputs, outputs=outputs,
-        compute_precision=ct.transform.FP16ComputePrecision(op_selector=lambda op: op.name not in fp32_ops),
-        minimum_deployment_target=target, skip_model_load=True)
-    del traced, module, model
-    gc.collect()
-    print(f"Converted in {time.perf_counter() - started:.0f}s", flush=True)
-    if args.palette_bits:
-        started = time.perf_counter()
-        config = ct.optimize.coreml.OpPalettizerConfig(mode="kmeans", nbits=args.palette_bits, weight_threshold=2048,
-                                                       num_kmeans_workers=args.kmeans_workers)
-        converted = ct.optimize.coreml.palettize_weights(converted, ct.optimize.coreml.OptimizationConfig(config))
-        print(f"Palettized to {args.palette_bits} bits in {time.perf_counter() - started:.0f}s", flush=True)
+        manifest = validate_capture(args.fixture.resolve())
+        fixture = {name: torch.from_numpy(read_fixture_array(args.fixture.resolve(), manifest, name, np).copy())
+                   for name in in_names}
     args.output.mkdir(parents=True, exist_ok=True)
-    package = args.output / f".chunk{args.chunk}.mlpackage"
-    shutil.rmtree(package, ignore_errors=True)
-    converted.save(str(package))
-    del converted
+    target = ct.target.macOS14  # iOS 17 op set: iOS 18 op set models have failed to load on the Neural Engine
+    parts = {}
+    # Every size is converted before any is palettized, so the PyTorch model is freed before k-means runs.
+    for width, height in sizes:
+        h, w = height // 16, width // 16
+        module = make_chunk(model, lo, hi, h, w, text_tokens, torch)
+        shapes = {"latent": (1, EXPECTED_CHANNELS, h, w), "timesteps": timestep_shape, "context": context_shape,
+                  "img": (1, h * w, hidden), "txt": (1, text_tokens, hidden),
+                  "hidden": (1, text_tokens + h * w, hidden), "vec": (1, hidden)}
+
+        def shape(name):
+            return shapes[name] if name in shapes else shapes[name.split("_")[0]]
+
+        if lo == 0:
+            # The fixture's values where its latent has this size; any values trace the same graph.
+            example = tuple(fixture[name] if tuple(fixture[name].shape) == tuple(shape(name))
+                            else torch.zeros(*shape(name), dtype=torch.float32) for name in in_names)
+        else:
+            example = tuple(torch.zeros(*shape(name), dtype=torch.float16) for name in in_names)
+        with torch.inference_mode():
+            traced = torch.jit.trace(module, example, strict=False, check_trace=False)
+        # Engine inputs and the final output are FP32; tensors between chunks stay FP16.
+        inputs = [ct.TensorType(name=name, shape=tuple(shape(name)),
+                                dtype=np.float32 if lo == 0 else np.float16) for name in in_names]
+        outputs = [ct.TensorType(name=name, dtype=np.float32 if name == "output" else np.float16)
+                   for name in out_names]
+        fp32_ops = set()
+        if lo == 0:
+            program = ct.convert(traced, convert_to="milinternal", inputs=inputs, minimum_deployment_target=target)
+            fp32_ops = timestep_only_ops(program, "timesteps")
+            del program
+        converted = ct.convert(
+            traced, convert_to="mlprogram", inputs=inputs, outputs=outputs,
+            compute_precision=ct.transform.FP16ComputePrecision(op_selector=lambda op: op.name not in fp32_ops),
+            minimum_deployment_target=target, skip_model_load=True)
+        package = args.output / f".chunk{args.chunk}_{width}x{height}.mlpackage"
+        shutil.rmtree(package, ignore_errors=True)
+        converted.save(str(package))
+        parts[function_name(width, height)] = package
+        del traced, module, converted
+        gc.collect()
+        print(f"{width}x{height}: converted ({time.perf_counter() - started:.0f}s so far)", flush=True)
+    del model, fixture
+    gc.collect()
+    if args.palette_bits:
+        # k-means gives the same palettes for the same weights, so every size's copy is identical and the
+        # multifunction merge stores it once. coremltools' k-means worker pool cannot be started twice in one
+        # process, so each size is palettized in its own.
+        for name, package in parts.items():
+            started = time.perf_counter()
+            subprocess.run([sys.executable, "-c", PALETTIZE, str(package), str(args.palette_bits),
+                            str(args.kmeans_workers)], check=True)
+            print(f"{name}: palettized to {args.palette_bits} bits in {time.perf_counter() - started:.0f}s", flush=True)
+    package = next(iter(parts.values()))
+    if len(parts) > 1:
+        package = args.output / f".chunk{args.chunk}.mlpackage"
+        shutil.rmtree(package, ignore_errors=True)
+        save_multifunction(parts, package, ct)
+        largest = max(package_bytes(p) for p in parts.values())
+        if package_bytes(package) > 1.1 * largest:
+            print(f"warning: the merged chunk is {package_bytes(package) / 1e9:.2f} GB against {largest / 1e9:.2f} GB "
+                  "for one size; its weights are not all shared", flush=True)
+        for part in parts.values():
+            shutil.rmtree(part)
     ct.utils.compile_model(str(package), str(final))
     shutil.rmtree(package, ignore_errors=True)
-    size = sum(f.stat().st_size for f in final.rglob("*") if f.is_file()) / 1e9
-    print(f"Saved {final} ({size:.2f} GB)", flush=True)
+    print(f"Saved {final} ({package_bytes(final) / 1e9:.2f} GB, {len(parts)} size(s): "
+          f"{', '.join(parts)})", flush=True)
 
 
 def main(argv=None):
@@ -555,6 +709,10 @@ def main(argv=None):
                         help="divide the residual streams (and SwiGLU products) by these powers of two, "
                              "an exact rewrite that keeps FP16 activations finite (check/trace)")
     parser.add_argument("--chunk", type=int, help="chunk: which chunk to export (1-based)")
+    parser.add_argument("--sizes", metavar="WxH[,WxH...]",
+                        help="chunk: image sizes, multiples of 16 (default: the fixture's); several make a "
+                             "multifunction model with one function per size sharing one copy of the weights "
+                             "(iOS 18 / macOS 15)")
     parser.add_argument("--cuts", default=",".join(map(str, DEFAULT_CUTS)),
                         help="chunk: cut before these of the 25 blocks (double 0-4, single 5-24)")
     parser.add_argument("--palette-bits", type=int, choices=(0, 4, 6, 8), default=8,
@@ -563,6 +721,8 @@ def main(argv=None):
                         help="chunk: k-means worker processes for palettization")
     parser.add_argument("--fused-attention", action="store_true",
                         help="chunk: one attention op over all heads (wrong on M2 Neural Engines)")
+    parser.add_argument("--official-rmsnorm", action="store_true",
+                        help="chunk: keep the official QK RMSNorm (wrong on M4 Neural Engines)")
     parser.add_argument("--device", choices=("cpu", "mps"), default="cpu",
                         help="PyTorch device for check/trace; use mps if CPU inference is too slow")
     args = parser.parse_args(argv)

@@ -12,7 +12,7 @@
 
 // Tiny image autoencoder whose untiled decode runs on a CoreML model (sd_ctx_params_t::coreml_tae_decoder_path,
 // --coreml-tae; see docs/coreml.md). Encoding, tiled decoding and circular padding use the ggml decoder,
-// which stays loaded: the CoreML graph has one fixed latent shape and the padding it was exported with.
+// which stays loaded: each CoreML function has one fixed latent shape and the padding it was exported with.
 struct CoreMLTinyImageAutoEncoder : public TinyImageAutoEncoder {
     bool coreml_requested = false;
 #ifdef SD_USE_COREML

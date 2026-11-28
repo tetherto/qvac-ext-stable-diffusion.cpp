@@ -341,25 +341,68 @@ void test_tae(const std::string& dir) {
 
     // A model whose output is not [N, 3, 8h, 8w] or [N, 3, 16h, 16w] is rejected at load.
     CHECK(CoreMLTAEDecoder::load(dir + "/tae_wrong_scale.mlpackage") == nullptr);
+
+    // A multifunction model decodes each latent size with its own function.
+    auto multi = CoreMLTAEDecoder::load(dir + "/tae_multi.mlpackage");
+    CHECK(multi != nullptr);
+    if (multi) {
+        for (int64_t w : {W, 2 * W}) {
+            const int64_t latent_shape[4] = {1, C, H, w};
+            const int64_t image_shape[4]  = {1, 3, 8 * H, 8 * w};
+            auto latent                   = ramp(C * H * w, 1.0f, 0.0f);
+            std::vector<float> image(3 * 64 * H * w, NAN);
+            CHECK(multi->decode(latent.data(), latent_shape, image.data(), image_shape));
+            bool exact = true;
+            for (int64_t c = 0; c < 3; c++) {
+                for (int64_t y = 0; y < 8 * H; y++) {
+                    for (int64_t x = 0; x < 8 * w; x++) {
+                        exact &= image[(c * 8 * H + y) * 8 * w + x] == latent[(c * H + y / 8) * w + x / 8];
+                    }
+                }
+            }
+            printf("  multifunction %lldx%lld: %s\n", (long long)(8 * w), (long long)(8 * H), exact ? "exact" : "wrong");
+            CHECK(exact);
+        }
+        const int64_t other_latent[4] = {1, C, 2 * H, W};
+        const int64_t other_image[4]  = {1, 3, 16 * H, 8 * W};
+        std::vector<float> latent(C * 2 * H * W, 0.0f), image(3 * 128 * H * W);
+        CHECK(!multi->decode(latent.data(), other_latent, image.data(), other_image));
+    }
 }
 
 // The FLUX.2 sidecar as one model and as two chunks passing an fp16 tensor: both compute
 // 0.5 * latent + sum(context * W) + 0.001 * timesteps (see make_fixtures.py).
 void test_flux(const std::string& dir) {
-    auto latent  = ramp(C * H * W, 1.0f, -0.5f);
-    auto context = ramp(T * D, 0.5f, 0.0f);
     const std::vector<float> timestep = {0.75f};
-    float bias                         = 0.001f * timestep[0];
+    const FluxCoreMLTensor ts{timestep.data(), {1, 1, 1, 1}};
+    auto context = ramp(T * D, 0.5f, 0.0f);
+    const FluxCoreMLTensor ctx{context.data(), {D, T, 1, 1}};
+    float bias = 0.001f * timestep[0];
     for (int64_t t = 0; t < T; t++) {
         for (int64_t d = 0; d < D; d++) {
             bias += context[t * D + d] * (0.1f * (t + 1) + 0.01f * (d + 1));
         }
     }
-    // ggml order (ne): latent [W, H, C, 1], timesteps [1, 1, 1, 1], context [D, T, 1, 1].
-    const FluxCoreMLTensor x{latent.data(), {W, H, C, 1}};
-    const FluxCoreMLTensor ts{timestep.data(), {1, 1, 1, 1}};
-    const FluxCoreMLTensor ctx{context.data(), {D, T, 1, 1}};
-    for (const char* name : {"flux.mlpackage", "flux_chunks"}) {
+    // Runs one latent of width w through the model and returns the max abs error, or INFINITY if it fails.
+    auto run = [&](FluxCoreMLModel* model, const char* name, int64_t w) {
+        auto latent = ramp(C * H * w, 1.0f, -0.5f);
+        // ggml order (ne): latent [W, H, C, 1], timesteps [1, 1, 1, 1], context [D, T, 1, 1].
+        const FluxCoreMLTensor x{latent.data(), {w, H, C, 1}};
+        std::vector<float> out(latent.size(), NAN);
+        std::string error;
+        if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error)) {
+            fprintf(stderr, "  %s: %s\n", name, error.c_str());
+            return INFINITY;
+        }
+        float err = 0.0f;
+        for (size_t i = 0; i < out.size(); i++) {
+            const float e = std::fabs(out[i] - (0.5f * latent[i] + bias));
+            err           = std::isnan(e) ? INFINITY : std::max(err, e);
+        }
+        printf("  %s, latent %lldx%lld: max abs error %.2e\n", name, (long long)w, (long long)H, err);
+        return err;
+    };
+    for (const char* name : {"flux.mlpackage", "flux_chunks", "flux_multi"}) {
         std::string error;
         FluxCoreMLModel* model = flux_coreml_open((dir + "/" + name).c_str(), &error);
         CHECK(model != nullptr);
@@ -367,19 +410,15 @@ void test_flux(const std::string& dir) {
             fprintf(stderr, "  %s: %s\n", name, error.c_str());
             continue;
         }
-        std::vector<float> out(latent.size(), NAN);
-        const bool ok = flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error);
-        CHECK(ok);
-        if (!ok) {
-            fprintf(stderr, "  %s: %s\n", name, error.c_str());
+        const bool multi = std::strcmp(name, "flux_multi") == 0;
+        CHECK(run(model, name, W) < 2e-3f);  // the chunks pass the hidden state in fp16
+        if (multi) {
+            // The second size, then the first again: each switch reloads that size's function.
+            CHECK(run(model, name, 2 * W) < 2e-3f);
+            CHECK(run(model, name, W) < 2e-3f);
         }
-        float err = 0.0f;
-        for (size_t i = 0; i < out.size(); i++) {
-            const float e = std::fabs(out[i] - (0.5f * latent[i] + bias));
-            err           = std::isnan(e) ? INFINITY : std::max(err, e);
-        }
-        printf("  %s: max abs error %.2e\n", name, err);
-        CHECK(err < 2e-3f);  // the chunks pass the hidden state in fp16
+        // A size the model was not exported for fails with an error instead of running.
+        CHECK(std::isinf(run(model, name, 3 * W)));
         flux_coreml_close(model);
     }
     // A folder that holds no chunks.

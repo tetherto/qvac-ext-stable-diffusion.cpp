@@ -89,6 +89,58 @@ inline NSURL* compiled_model_url(const std::string& path, const char* tag) {
     return out;
 }
 
+struct ModelFunction {
+    std::string name;
+    MLModelDescription* description;
+};
+
+// The functions of a multifunction model (one fixed shape per resolution, iOS 18 / macOS 15) with their
+// descriptions, read without loading the model. Empty for a single-function model or on older systems.
+inline std::vector<ModelFunction> list_functions(NSURL* url) {
+    std::vector<ModelFunction> functions;
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        MLModelAsset* asset = [MLModelAsset modelAssetWithURL:url error:nil];
+        if (asset == nil) {
+            return functions;
+        }
+        __block NSArray<NSString*>* names = nil;
+        dispatch_semaphore_t done         = dispatch_semaphore_create(0);
+        [asset functionNamesWithCompletionHandler:^(NSArray<NSString*>* result, NSError* err) {
+            (void)err;
+            names = result;
+            dispatch_semaphore_signal(done);
+        }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        for (NSString* name in names) {
+            __block MLModelDescription* description = nil;
+            [asset modelDescriptionOfFunctionNamed:name
+                                 completionHandler:^(MLModelDescription* result, NSError* err) {
+                                     (void)err;
+                                     description = result;
+                                     dispatch_semaphore_signal(done);
+                                 }];
+            dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            functions.push_back({name.UTF8String, description});
+        }
+    }
+    return functions;
+}
+
+// A configuration that selects `function` of a multifunction model (none when it is empty).
+inline MLModelConfiguration* model_config(MLComputeUnits units, const std::string& function, const char* tag) {
+    MLModelConfiguration* config = [[MLModelConfiguration alloc] init];
+    config.computeUnits          = units;
+    if (!function.empty()) {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            config.functionName = [NSString stringWithUTF8String:function.c_str()];
+        } else {
+            LOG_ERROR("%s: multifunction models need iOS 18 / macOS 15", tag);
+            return nil;
+        }
+    }
+    return config;
+}
+
 // Wraps contiguous float32 memory as a multiarray without copying.
 inline MLMultiArray* wrap(const float* data, const std::vector<int64_t>& shape, NSError** error) {
     NSMutableArray<NSNumber*>* dims    = [NSMutableArray array];

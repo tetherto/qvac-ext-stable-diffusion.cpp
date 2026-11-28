@@ -7,15 +7,28 @@
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
 
+#include <chrono>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "coreml_utils.h"
+
+// One fixed-shape denoiser. A multifunction model has one per resolution, all sharing the same weights.
+struct FluxFunction {
+    std::string name;                           // empty for a single-function model
+    NSArray<NSNumber*>* __strong latent = nil;  // the latent shape it takes
+    NSArray<MLModel*>* __strong stages  = nil;  // one per chunk, loaded on first use
+};
 
 struct FluxCoreMLModel {
     // One model, or the chunks of one in order. Chunk inputs other than the engine's are outputs of
     // earlier chunks, which are passed on without conversion.
-    NSArray<MLModel*>* __strong stages = nil;
+    std::vector<NSURL*> urls;
+    MLComputeUnits compute_units;
+    std::vector<FluxFunction> functions;
     std::mutex prediction_mutex;
 };
 
@@ -72,6 +85,93 @@ namespace flux_coreml_detail {
         return false;
     }
 
+    // Every chunk input must be an engine input or an earlier chunk's output, and the last chunk returns output.
+    bool check_stages(const std::vector<MLModelDescription*>& stages, const std::string& label, std::string* error) {
+        NSMutableSet<NSString*>* available =
+            [NSMutableSet setWithArray:@[ @"latent", @"timesteps", @"context", @"pooled", @"guidance" ]];
+        for (size_t i = 0; i < stages.size(); ++i) {
+            if (stages[i] == nil) {
+                *error = label + ": chunk " + std::to_string(i + 1) + " has no such function";
+                return false;
+            }
+            for (NSString* name in stages[i].inputDescriptionsByName) {
+                if (![available containsObject:name]) {
+                    *error = label + ": chunk " + std::to_string(i + 1) + " takes '" + name.UTF8String +
+                             "', which is neither an engine input nor an earlier chunk's output";
+                    return false;
+                }
+            }
+            [available addObjectsFromArray:stages[i].outputDescriptionsByName.allKeys];
+        }
+        for (NSString* required in @[ @"latent", @"timesteps", @"context" ]) {
+            bool taken = false;
+            for (MLModelDescription* stage : stages) {
+                MLFeatureDescription* input = stage.inputDescriptionsByName[required];
+                taken |= input != nil && input.type == MLFeatureTypeMultiArray;
+            }
+            if (!taken) {
+                *error = label + " is missing input: " + required.UTF8String;
+                return false;
+            }
+        }
+        MLFeatureDescription* output = stages.back().outputDescriptionsByName[@"output"];
+        if (!output || output.type != MLFeatureTypeMultiArray) {
+            *error = label + " is missing output: output";
+            return false;
+        }
+        return true;
+    }
+
+    NSArray<NSNumber*>* latent_shape(const std::vector<MLModelDescription*>& stages) {
+        for (MLModelDescription* stage : stages) {
+            MLFeatureDescription* latent = stage.inputDescriptionsByName[@"latent"];
+            if (latent)
+                return latent.multiArrayConstraint.shape;
+        }
+        return nil;
+    }
+
+    std::string size_name(NSArray<NSNumber*>* latent) {
+        // FLUX.2 latents are 1/16 of the image size.
+        return latent.count == 4 ? std::to_string(latent[3].longLongValue * 16) + "x" +
+                                       std::to_string(latent[2].longLongValue * 16)
+                                 : "?";
+    }
+
+    // Loads f's chunks and releases the other functions', so one resolution's Neural Engine programs are
+    // resident at a time (iOS counts them against the app's memory limit).
+    bool load_function(FluxCoreMLModel* model, FluxFunction& f, std::string* error) {
+        MLModelConfiguration* config = sd_coreml::model_config(model->compute_units, f.name, "coreml flux");
+        if (!config) {
+            *error = "multifunction models need iOS 18 / macOS 15";
+            return false;
+        }
+        for (FluxFunction& other : model->functions)
+            other.stages = nil;
+        const auto start                 = std::chrono::steady_clock::now();
+        NSMutableArray<MLModel*>* stages = [NSMutableArray arrayWithCapacity:model->urls.size()];
+        std::vector<MLModelDescription*> descriptions;
+        for (size_t i = 0; i < model->urls.size(); ++i) {
+            NSError* ns_error = nil;
+            MLModel* stage    = [MLModel modelWithContentsOfURL:model->urls[i] configuration:config error:&ns_error];
+            if (!stage) {
+                *error = std::string(model->urls[i].path.UTF8String) + ": " +
+                         (ns_error ? ns_error.localizedDescription.UTF8String : "Core ML model load failed");
+                return false;
+            }
+            [stages addObject:stage];
+            descriptions.push_back(stage.modelDescription);
+        }
+        if (!check_stages(descriptions, "Core ML FLUX.2 model", error))
+            return false;
+        f.latent = latent_shape(descriptions);
+        f.stages = stages;
+        if (!f.name.empty())
+            LOG_INFO("coreml flux: loaded %s (%s) in %.2f s", f.name.c_str(), size_name(f.latent).c_str(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        return true;
+    }
+
 }  // namespace flux_coreml_detail
 
 FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
@@ -97,57 +197,49 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
                 return nullptr;
             }
         }
+        auto result = std::make_unique<FluxCoreMLModel>();
         // CPU and Neural Engine unless SD_COREML_COMPUTE_UNITS says otherwise, as for the other sidecars.
         // A float32 export (export_flux2_klein_coreml.py convert) needs SD_COREML_COMPUTE_UNITS=all.
-        MLModelConfiguration* config = [[MLModelConfiguration alloc] init];
-        config.computeUnits          = sd_coreml::compute_units_from_env();
-        NSMutableArray<MLModel*>* stages = [NSMutableArray arrayWithCapacity:paths.size()];
-        NSMutableSet<NSString*>* available =
-            [NSMutableSet setWithArray:@[ @"latent", @"timesteps", @"context", @"pooled", @"guidance" ]];
-        for (size_t i = 0; i < paths.size(); ++i) {
-            NSURL* url = sd_coreml::compiled_model_url(paths[i], "coreml flux");
+        result->compute_units = sd_coreml::compute_units_from_env();
+        for (const std::string& chunk : paths) {
+            NSURL* url = sd_coreml::compiled_model_url(chunk, "coreml flux");
             if (!url) {
-                *error = "could not compile " + paths[i];
+                *error = "could not compile " + chunk;
                 return nullptr;
             }
-            NSError* ns_error = nil;
-            MLModel* model    = [MLModel modelWithContentsOfURL:url configuration:config error:&ns_error];
-            if (!model) {
-                *error = paths[i] + ": " + (ns_error ? ns_error.localizedDescription.UTF8String : "Core ML model load failed");
+            result->urls.push_back(url);
+        }
+        // A multifunction model (export_flux2_klein_coreml.py --sizes) has one function per resolution in
+        // every chunk. Each is checked from its description here and loaded when a latent of its size arrives.
+        std::vector<std::map<std::string, MLModelDescription*>> listed(result->urls.size());
+        for (size_t i = 0; i < result->urls.size(); ++i) {
+            for (const sd_coreml::ModelFunction& f : sd_coreml::list_functions(result->urls[i]))
+                listed[i][f.name] = f.description;
+        }
+        for (const auto& [name, description] : listed[0]) {
+            std::vector<MLModelDescription*> stages;
+            for (const auto& chunk : listed) {
+                auto it = chunk.find(name);
+                stages.push_back(it == chunk.end() ? nil : it->second);
+            }
+            if (!flux_coreml_detail::check_stages(stages, "Core ML FLUX.2 function " + name, error))
                 return nullptr;
-            }
-            for (NSString* name in model.modelDescription.inputDescriptionsByName) {
-                if (![available containsObject:name]) {
-                    *error = paths[i] + " takes '" + name.UTF8String +
-                             "', which is neither an engine input nor an earlier chunk's output";
-                    return nullptr;
-                }
-            }
-            [available addObjectsFromArray:model.modelDescription.outputDescriptionsByName.allKeys];
-            [stages addObject:model];
+            FluxFunction f;
+            f.name   = name;
+            f.latent = flux_coreml_detail::latent_shape(stages);
+            result->functions.push_back(f);
         }
-        for (NSString* required in @[ @"latent", @"timesteps", @"context" ]) {
-            bool taken = false;
-            for (MLModel* stage in stages) {
-                MLFeatureDescription* input = stage.modelDescription.inputDescriptionsByName[required];
-                taken |= input != nil && input.type == MLFeatureTypeMultiArray;
-            }
-            if (!taken) {
-                *error = "Core ML FLUX.2 model is missing input: ";
-                *error += required.UTF8String;
+        if (result->functions.empty()) {
+            result->functions.emplace_back();
+            if (!flux_coreml_detail::load_function(result.get(), result->functions[0], error))
                 return nullptr;
-            }
         }
-        MLFeatureDescription* output = stages.lastObject.modelDescription.outputDescriptionsByName[@"output"];
-        if (!output || output.type != MLFeatureTypeMultiArray) {
-            *error = "Core ML FLUX.2 model is missing output: output";
-            return nullptr;
-        }
-        LOG_INFO("coreml flux: %zu stage(s), compute units %s", paths.size(),
-                 sd_coreml::compute_units_name(config.computeUnits));
-        auto* result   = new FluxCoreMLModel();
-        result->stages = stages;
-        return result;
+        std::string sizes;
+        for (const FluxFunction& f : result->functions)
+            sizes += " " + flux_coreml_detail::size_name(f.latent);
+        LOG_INFO("coreml flux: %zu stage(s), %zu function(s), WxH:%s, compute units %s", paths.size(),
+                 result->functions.size(), sizes.c_str(), sd_coreml::compute_units_name(result->compute_units));
+        return result.release();
     }
 }
 
@@ -170,9 +262,23 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
         }
         // One compiled model instance is shared by calls from the same engine context.
         std::lock_guard<std::mutex> lock(model->prediction_mutex);
+        FluxFunction* function = nullptr;
+        for (FluxFunction& f : model->functions) {
+            if (flux_coreml_detail::matches_shape(f.latent, latent.ne))
+                function = &f;
+        }
+        if (!function) {
+            *error = "no Core ML function for a " + std::to_string(latent.ne[0] * 16) + "x" +
+                     std::to_string(latent.ne[1] * 16) + " image; the model has:";
+            for (const FluxFunction& f : model->functions)
+                *error += " " + flux_coreml_detail::size_name(f.latent);
+            return false;
+        }
+        if (!function->stages && !flux_coreml_detail::load_function(model, *function, error))
+            return false;
         NSMutableDictionary<NSString*, MLFeatureValue*>* values = [NSMutableDictionary dictionary];
         id<MLFeatureProvider> result                            = nil;
-        for (MLModel* stage in model->stages) {
+        for (MLModel* stage in function->stages) {
             NSDictionary<NSString*, MLFeatureDescription*>* descriptions =
                 stage.modelDescription.inputDescriptionsByName;
             NSMutableDictionary<NSString*, MLFeatureValue*>* feed =

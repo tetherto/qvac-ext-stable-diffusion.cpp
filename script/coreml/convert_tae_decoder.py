@@ -8,6 +8,8 @@ The model takes and returns float32 with the names the runtime expects:
   TAEF2: latent [1, 128, H/16, W/16] -> image [1, 3, H, W]
 TAEF2 decodes 32-channel latents; FLUX.2 hands the decoder its 128-channel latent with 2x2 patches
 folded into channels, so the graph starts with the same unpatchify (a pixel shuffle) as sd.cpp's TAESD.
+Several sizes (--size 512x512,1024x1024) make a multifunction model (iOS 18 / macOS 15): one fixed-shape
+function per size (tae_<W>x<H>) sharing the weights; the runtime picks the one matching the latent.
 
 This is the same graph as sd.cpp's TinyDecoder: the tanh clamp, then the decoder layers. It leaves
 out the x * 2 - 1 that diffusers' DecoderTiny.forward ends with; exporting that by mistake gives
@@ -17,6 +19,7 @@ upsampling and one tanh, so it runs entirely on the Neural Engine and needs no o
 Examples:
   python convert_tae_decoder.py --vae sdxs-512-dreamshaper/vae --out sdxs_tae_decoder.mlpackage --compile
   python convert_tae_decoder.py --vae taef2.safetensors --size 512x512 --out taef2_decoder.mlpackage --compile
+  python convert_tae_decoder.py --vae taef2.safetensors --size 512x512,1024x1024 --out taef2_decoder.mlpackage --compile
 
 pip install torch==2.5.1 diffusers==0.31.0 coremltools==8.3.0 numpy==1.26.4
 """
@@ -104,12 +107,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--vae", required=True, help="diffusers AutoencoderTiny folder (SDXS's vae/, madebyollin/taesd) or taesd/taef2 .safetensors")
     parser.add_argument("--out", required=True, help="output .mlpackage path")
-    parser.add_argument("--size", default="512x512", help="image size as WIDTHxHEIGHT (multiples of 8)")
+    parser.add_argument("--size", default="512x512",
+                        help="image size as WIDTHxHEIGHT (multiples of 8, 16 for TAEF2); a comma-separated list "
+                             "makes a multifunction model")
     parser.add_argument("--target", choices=["iOS17", "iOS18"], default="iOS17", help="op set")
     parser.add_argument("--compile", action="store_true", help="also write a compiled .mlmodelc next to the package")
     args = parser.parse_args()
 
-    width, height = (int(v) for v in args.size.lower().split("x"))
+    sizes = [tuple(int(v) for v in size.lower().split("x")) for size in args.size.split(",")]
     if args.vae.endswith(".safetensors"):
         wrapper = load_raw_decoder(args.vae)
         channels, factor = wrapper.latent_channels, 8 * wrapper.patch
@@ -119,40 +124,57 @@ def main():
             raise SystemExit(f"error: expected 4 latent channels, got {vae.config.latent_channels}")
         wrapper = DecoderWrapper(vae).eval()
         channels, factor = 4, 8
-    if width % factor or height % factor:
-        raise SystemExit(f"error: {args.size}: width and height must be multiples of {factor}")
+    for width, height in sizes:
+        if width % factor or height % factor:
+            raise SystemExit(f"error: {width}x{height}: width and height must be multiples of {factor}")
 
-    torch.manual_seed(0)
-    latent = torch.randn(1, channels, height // factor, width // factor)
-    with torch.no_grad():
-        traced = torch.jit.trace(wrapper, (latent,), strict=False)
-        reference = wrapper(latent).numpy()
+    parts = {}
+    for width, height in sizes:
+        torch.manual_seed(0)
+        latent = torch.randn(1, channels, height // factor, width // factor)
+        with torch.no_grad():
+            traced = torch.jit.trace(wrapper, (latent,), strict=False)
+            reference = wrapper(latent).numpy()
 
-    t0 = time.time()
-    mlmodel = ct.convert(
-        traced,
-        convert_to="mlprogram",
-        inputs=[ct.TensorType(name="latent", shape=latent.shape, dtype=np.float32)],
-        outputs=[ct.TensorType(name="image", dtype=np.float32)],
-        compute_precision=ct.precision.FLOAT16,
-        minimum_deployment_target=getattr(ct.target, args.target),
-    )
-    print(f"{width}x{height}: converted in {time.time() - t0:.1f} s")
-    mlmodel.short_description = f"Tiny autoencoder decoder {Path(args.vae).resolve()} for sd-cli --coreml-tae"
-    mlmodel.save(args.out)
+        t0 = time.time()
+        mlmodel = ct.convert(
+            traced,
+            convert_to="mlprogram",
+            inputs=[ct.TensorType(name="latent", shape=latent.shape, dtype=np.float32)],
+            outputs=[ct.TensorType(name="image", dtype=np.float32)],
+            compute_precision=ct.precision.FLOAT16,
+            minimum_deployment_target=getattr(ct.target, args.target),
+        )
+        print(f"{width}x{height}: converted in {time.time() - t0:.1f} s")
+        mlmodel.short_description = f"Tiny autoencoder decoder {Path(args.vae).resolve()} for sd-cli --coreml-tae"
+        name = f"tae_{width}x{height}" if len(sizes) > 1 else None
+        path = str(Path(args.out).with_suffix("")) + f"_{width}x{height}.mlpackage" if name else args.out
+        mlmodel.save(path)
+        parts[name] = (path, latent, reference)
+
+    if len(sizes) > 1:
+        desc = ct.utils.MultiFunctionDescriptor()
+        for name, (path, _, _) in parts.items():
+            desc.add_function(path, src_function_name="main", target_function_name=name)
+        desc.default_function_name = next(iter(parts))
+        ct.utils.save_multifunction(desc, args.out)
+        for path, _, _ in parts.values():
+            shutil.rmtree(path)
 
     # Check against PyTorch fp32 on this Mac, as PSNR of the [0, 1] image after clamping.
-    inputs = {"latent": latent.numpy()}
-    ref = np.clip(reference, 0, 1)
-    for units in (ct.ComputeUnit.CPU_AND_NE, ct.ComputeUnit.CPU_AND_GPU):
-        model = ct.models.MLModel(args.out, compute_units=units)
-        model.predict(inputs)  # warm-up
-        t0 = time.time()
-        out = model.predict(inputs)["image"]
-        dt = time.time() - t0
-        mse = float(((np.clip(out, 0, 1) - ref) ** 2).mean())
-        psnr = 10 * np.log10(1.0 / mse) if mse > 0 else float("inf")
-        print(f"{units.name}: {dt * 1000:.1f} ms, max abs err {np.abs(out - reference).max():.4f}, PSNR vs fp32 {psnr:.1f} dB")
+    for name, (_, latent, reference) in parts.items():
+        inputs = {"latent": latent.numpy()}
+        ref = np.clip(reference, 0, 1)
+        for units in (ct.ComputeUnit.CPU_AND_NE, ct.ComputeUnit.CPU_AND_GPU):
+            model = ct.models.MLModel(args.out, compute_units=units, **({"function_name": name} if name else {}))
+            model.predict(inputs)  # warm-up
+            t0 = time.time()
+            out = model.predict(inputs)["image"]
+            dt = time.time() - t0
+            mse = float(((np.clip(out, 0, 1) - ref) ** 2).mean())
+            psnr = 10 * np.log10(1.0 / mse) if mse > 0 else float("inf")
+            print(f"{name or args.size} {units.name}: {dt * 1000:.1f} ms, max abs err {np.abs(out - reference).max():.4f}, "
+                  f"PSNR vs fp32 {psnr:.1f} dB")
 
     if args.compile:
         out_dir = Path(args.out).resolve().parent

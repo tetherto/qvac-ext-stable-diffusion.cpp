@@ -2,7 +2,8 @@
 
 import unittest
 
-from export_flux2_klein_coreml import DEFAULT_CUTS, chunk_bounds, chunk_io, chunk_weight_filter, fixture_shapes
+from export_flux2_klein_coreml import (DEFAULT_CUTS, chunk_bounds, chunk_io, chunk_weight_filter, fixture_shapes,
+                                       parse_sizes)
 
 
 def manifest(latent=(64, 64, 128, 1), context=(7680, 512, 1, 1)):
@@ -34,6 +35,16 @@ class FixtureShapeTests(unittest.TestCase):
             fixture_shapes(captured)
 
 
+class SizeTests(unittest.TestCase):
+    def test_sizes(self):
+        self.assertEqual(parse_sizes("512x512,768X1024"), [(512, 512), (768, 1024)])
+
+    def test_rejects_bad_sizes(self):
+        for text in ("512", "520x512", "0x512", "512x512,512x512", "axb"):
+            with self.assertRaises(ValueError, msg=text):
+                parse_sizes(text)
+
+
 class ChunkTests(unittest.TestCase):
     def test_default_cuts(self):
         self.assertEqual(chunk_bounds(DEFAULT_CUTS), [(0, 3), (3, 6), (6, 13), (13, 20), (20, 25)])
@@ -52,6 +63,8 @@ class ChunkTests(unittest.TestCase):
         self.assertEqual(chunk_io(20, 25)[1], ["output"])
         self.assertEqual(chunk_io(0, 3)[1], ["img_3", "txt_3", "vec"])
         self.assertEqual(chunk_io(3, 6), (["img_3", "txt_3", "vec"], ["hidden_6"]))
+        self.assertEqual(chunk_io(3, 5), (["img_3", "txt_3", "vec"], ["hidden_5"]))
+        self.assertEqual(chunk_io(5, 6), (["hidden_5", "vec"], ["hidden_6"]))
 
     def test_weights_per_chunk(self):
         first, middle, last = chunk_weight_filter(0, 3), chunk_weight_filter(6, 13), chunk_weight_filter(20, 25)
