@@ -1661,10 +1661,10 @@ namespace sd::pipeline {
         if (!reg) {
             return false;
         }
-        using CuDnnEnabled = bool (*)(ggml_backend_dev_t);
-        const auto enabled = reinterpret_cast<CuDnnEnabled>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_h3_cudnn_sdpa_enabled"));
-        return enabled && enabled(device) && sd->flash_attention_for(SDBackendModule::DIFFUSION);
+        using IsDgxSpark        = bool (*)(ggml_backend_dev_t);
+        const auto is_dgx_spark = reinterpret_cast<IsDgxSpark>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_is_dgx_spark"));
+        return is_dgx_spark && is_dgx_spark(device) && sd->flash_attention_for(SDBackendModule::DIFFUSION);
     }
 
     bool generate_video(StableDiffusionGGML* sd,

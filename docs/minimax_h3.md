@@ -109,9 +109,9 @@ frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
 
 ## NVIDIA DGX Spark (GB10)
 
-A build with Spark cuDNN support defaults to cuDNN for eligible attention,
-BF16 cuBLAS with FP32 accumulation for the main MiniMax-H3 Q4_K projections,
-and EasyCache with `threshold=0.40,start=0.10,end=0.90` on a single GB10.
+The Spark build defaults to native CUDA attention, BF16 cuBLAS with FP32
+accumulation for the main MiniMax-H3 Q4_K projections, and EasyCache with
+`threshold=0.40,start=0.10,end=0.90` on a single GB10.
 The EasyCache preset applies when cache settings are omitted and Flash
 Attention is enabled. The tested configuration uses the full FL2VA model
 and both original VAEs.
@@ -120,13 +120,18 @@ Use `--cache-mode disabled` in the CLI or `"cache_mode": "disabled"` in a server
 request to run without EasyCache. In the C API, `sd_vid_gen_params_init` selects
 `SD_CACHE_AUTO`. Set `cache.mode` to `SD_CACHE_DISABLED` for an uncached request.
 Set `GGML_CUDA_H3_BF16_PROJECTIONS=0` to use the regular Q4_K projections.
-Set `GGML_CUDA_H3_CUDNN_SDPA=0` to select native attention and regular Q4_K
-projections and disable the automatic EasyCache preset.
 
-For a native build, select a GGML source with Spark cuDNN support and configure
+To opt into cuDNN, select a GGML source with Spark cuDNN support and configure
 with `SD_CUDA=ON`, `GGML_CUDA_CUDNN_SDPA=ON` and `GGML_CUDA_GRAPHS=OFF`. Set
 `CUDNN_ROOT` to the cuDNN 9 SDK and `CUDNN_FRONTEND_ROOT` to the cuDNN frontend
-checkout. The Spark container build supplies these dependencies.
+checkout. With a cuDNN-enabled build, set `GGML_CUDA_H3_CUDNN_SDPA=1` when
+launching the CLI or server. BF16 projections and EasyCache work with either
+attention backend.
+
+The standard Spark image uses `GGML_CUDA_CUDNN_SDPA=OFF`. For an optional
+container build, use the Spark build arguments with `CUDA_VERSION=13.0.0`,
+`CUDA_ARCHITECTURES=121a-real`, `GGML_CUDA_ENABLE_DYNAMIC_CPU_BACKENDS=OFF`,
+and `GGML_CUDA_CUDNN_SDPA=ON`. Set `GGML_CUDA_H3_CUDNN_SDPA=1` when running it.
 
 ## Strix ROCm (gfx1151)
 
