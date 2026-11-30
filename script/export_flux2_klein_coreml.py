@@ -113,11 +113,11 @@ def load_official_model(source, weights, dtype, device, torch, safe_fp16=False, 
     sys.path.insert(0, str(source_root))
     from flux2 import model as flux2_model
 
-    # With no reference tokens, the official attention function reduces to
-    # ordinary full self-attention. Avoid tracing its empty reference branch.
-    def no_reference_attention(q, k, v, num_txt_tokens, num_ref_tokens, kv_cache=None):
+    # ggml attends over the generation and reference tokens as a single sequence.
+    # Keep the official model's separate reference KV cache out of this trace.
+    def full_attention(q, k, v, num_txt_tokens, num_ref_tokens, kv_cache=None):
         if num_ref_tokens != 0 or kv_cache is not None:
-            raise ValueError("the Core ML exporter supports text-to-image without references")
+            raise ValueError("the Core ML exporter does not use the reference KV cache")
         if split_attention_heads:
             # One attention per head. On an M2's Neural Engine, attention over all 24 heads of the
             # 1536-token sequence in one op returns wrong values (normalized error above 1), while
@@ -155,7 +155,7 @@ def load_official_model(source, weights, dtype, device, torch, safe_fp16=False, 
 
         return rotate(xq), rotate(xk)
 
-    flux2_model.causal_attn_fn = no_reference_attention
+    flux2_model.causal_attn_fn = full_attention
     flux2_model.EmbedND.forward = compact_embed_nd
     flux2_model.apply_rope = compact_apply_rope
 
@@ -168,7 +168,7 @@ def load_official_model(source, weights, dtype, device, torch, safe_fp16=False, 
     # Both act on each token alone, so the split gives the same values.
     def split_single_forward(self, x, pe, mod, num_txt_tokens, num_ref_tokens):
         if num_ref_tokens != 0:
-            raise ValueError("the Core ML exporter supports text-to-image without references")
+            raise ValueError("the Core ML exporter does not use the reference KV cache")
         mod_shift, mod_scale, mod_gate = mod
         x_mod = (1 + mod_scale) * self.pre_norm(x) + mod_shift
         w, width, hidden = self.linear1.weight, 3 * self.hidden_size, self.mlp_hidden_dim
@@ -312,7 +312,7 @@ def chunk_weight_filter(lo, hi):
     return lambda name: name.startswith(shared + blocks)
 
 
-def chunk_io(lo, hi):
+def chunk_io(lo, hi, reference=False):
     """Input and output names of the chunk for blocks [lo, hi).
 
     A boundary inside the double blocks passes img_<k> and txt_<k>; one at or after their end passes
@@ -322,15 +322,22 @@ def chunk_io(lo, hi):
         return [f"img_{k}", f"txt_{k}"] if k < DOUBLE_BLOCKS else [f"hidden_{k}"]
 
     inputs = ["latent", "timesteps", "context"] if lo == 0 else edge(lo) + ["vec"]
+    if lo == 0 and reference:
+        inputs.append("reference_latent")
     outputs = ["output"] if hi == TOTAL_BLOCKS else edge(hi) + (["vec"] if lo == 0 else [])
     return inputs, outputs
 
 
-def make_chunk(model, lo, hi, height, width, text_tokens, torch):
+def make_chunk(model, lo, hi, height, width, text_tokens, torch, reference=False):
     """The engine-facing denoiser restricted to blocks [lo, hi), with chunk_io's inputs and outputs."""
     from flux2 import model as flux2_model
 
     image_ids, text_ids = position_ids(height, width, text_tokens, torch, "cpu")
+    image_tokens = height * width
+    if reference:
+        reference_ids = image_ids.clone()
+        reference_ids[..., 0] = 10  # First reference with increasing positions on FLUX.2.
+        image_ids = torch.cat((image_ids, reference_ids), dim=1)
 
     class Chunk(torch.nn.Module):
         def __init__(self):
@@ -342,9 +349,12 @@ def make_chunk(model, lo, hi, height, width, text_tokens, torch):
         def forward(self, *args):
             m = self.m
             if lo == 0:
-                latent, timesteps, context = args
+                latent, timesteps, context = args[:3]
                 dtype = m.img_in.weight.dtype
-                x = latent.permute(0, 2, 3, 1).reshape(1, height * width, EXPECTED_CHANNELS).to(dtype)
+                x = latent.permute(0, 2, 3, 1).reshape(1, image_tokens, EXPECTED_CHANNELS).to(dtype)
+                if reference:
+                    ref = args[3].permute(0, 2, 3, 1).reshape(1, image_tokens, EXPECTED_CHANNELS).to(dtype)
+                    x = torch.cat((x, ref), dim=1)
                 ctx = context.reshape(1, text_tokens, EXPECTED_CONTEXT_WIDTH).to(dtype)
                 vec = m.time_in(flux2_model.timestep_embedding(timesteps.reshape(1), 256))
                 state = (m.img_in(x), m.txt_in(ctx))
@@ -370,7 +380,7 @@ def make_chunk(model, lo, hi, height, width, text_tokens, torch):
                 x, _ = block.forward_kv_extract(x, pe, mod, text_tokens, num_ref_tokens=0)
             if hi < TOTAL_BLOCKS:
                 return (x, vec) if lo == 0 else x
-            x = m.final_layer(x[:, text_tokens:, ...], vec)
+            x = m.final_layer(x[:, text_tokens:text_tokens + image_tokens, ...], vec)
             return x.reshape(1, height, width, EXPECTED_CHANNELS).permute(0, 3, 1, 2).float()
 
     return Chunk().eval()
@@ -609,30 +619,33 @@ def export_chunk(args, parser, rescale, latent_shape, timestep_shape, context_sh
                                 rescale=rescale, split_attention_heads=not args.fused_attention,
                                 load_only=chunk_weight_filter(lo, hi),
                                 layer_norm_rmsnorm=not args.official_rmsnorm)
-    in_names, out_names = chunk_io(lo, hi)
+    in_names, out_names = chunk_io(lo, hi, args.reference)
     hidden = model.hidden_size
     fixture = {}
     if lo == 0:
         manifest = validate_capture(args.fixture.resolve())
         fixture = {name: torch.from_numpy(read_fixture_array(args.fixture.resolve(), manifest, name, np).copy())
-                   for name in in_names}
+                   for name in in_names if name in manifest["tensors"]}
     args.output.mkdir(parents=True, exist_ok=True)
     target = ct.target.macOS14  # iOS 17 op set: iOS 18 op set models have failed to load on the Neural Engine
     parts = {}
     # Every size is converted before any is palettized, so the PyTorch model is freed before k-means runs.
     for width, height in sizes:
         h, w = height // 16, width // 16
-        module = make_chunk(model, lo, hi, h, w, text_tokens, torch)
-        shapes = {"latent": (1, EXPECTED_CHANNELS, h, w), "timesteps": timestep_shape, "context": context_shape,
-                  "img": (1, h * w, hidden), "txt": (1, text_tokens, hidden),
-                  "hidden": (1, text_tokens + h * w, hidden), "vec": (1, hidden)}
+        module = make_chunk(model, lo, hi, h, w, text_tokens, torch, args.reference)
+        image_tokens = h * w * (2 if args.reference else 1)
+        image_shape = (1, EXPECTED_CHANNELS, h, w)
+        shapes = {"latent": image_shape, "reference_latent": image_shape,
+                  "timesteps": timestep_shape, "context": context_shape,
+                  "img": (1, image_tokens, hidden), "txt": (1, text_tokens, hidden),
+                  "hidden": (1, text_tokens + image_tokens, hidden), "vec": (1, hidden)}
 
         def shape(name):
             return shapes[name] if name in shapes else shapes[name.split("_")[0]]
 
         if lo == 0:
             # The fixture's values where its latent has this size; any values trace the same graph.
-            example = tuple(fixture[name] if tuple(fixture[name].shape) == tuple(shape(name))
+            example = tuple(fixture[name] if name in fixture and tuple(fixture[name].shape) == tuple(shape(name))
                             else torch.zeros(*shape(name), dtype=torch.float32) for name in in_names)
         else:
             example = tuple(torch.zeros(*shape(name), dtype=torch.float16) for name in in_names)
@@ -709,6 +722,8 @@ def main(argv=None):
                         help="divide the residual streams (and SwiGLU products) by these powers of two, "
                              "an exact rewrite that keeps FP16 activations finite (check/trace)")
     parser.add_argument("--chunk", type=int, help="chunk: which chunk to export (1-based)")
+    parser.add_argument("--reference", action="store_true",
+                        help="chunk: require one reference latent matching the output size")
     parser.add_argument("--sizes", metavar="WxH[,WxH...]",
                         help="chunk: image sizes, multiples of 16 (default: the fixture's); several make a "
                              "multifunction model with one function per size sharing one copy of the weights "
@@ -726,6 +741,8 @@ def main(argv=None):
     parser.add_argument("--device", choices=("cpu", "mps"), default="cpu",
                         help="PyTorch device for check/trace; use mps if CPU inference is too slow")
     args = parser.parse_args(argv)
+    if args.reference and args.mode != "chunk":
+        parser.error("--reference is only supported in chunk mode")
     if args.finite_only and args.mode != "check":
         parser.error("--finite-only is supported only in check mode")
     if args.locate_nonfinite and (args.mode != "check" or not args.finite_only):

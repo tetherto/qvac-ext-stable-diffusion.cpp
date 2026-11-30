@@ -98,7 +98,7 @@ sd-cli -m sdxs-f16.gguf --coreml-diffusion sdxs_unet_fp16.mlmodelc --coreml-tae 
 
 The two options are independent. `-m` still has to point at the full model: the text encoder and VAE come from it, and the UNet tensors in it are skipped. `--coreml-tae` needs the image tiny autoencoder (SDXS, or `--taesd` with an SD, SDXL or FLUX.2 model); with `--vae-tiling` the decoder falls back to ggml, because the CoreML decoder has one fixed latent shape. `SD_COREML_COMPUTE_UNITS` picks where CoreML runs: `cpu_ne` (default), `all`, `cpu_gpu` or `cpu`.
 
-The sidecars run fixed graphs, so some options are rejected instead of being silently ignored. With `--coreml-diffusion`, a generation with circular padding (`--circular`, `--circularx`, `--circulary`) or any LoRA fails with an error; the FLUX.2 denoiser also rejects reference images. With `--coreml-tae`, circular padding, tiling and encoding use the ggml tiny decoder, which stays loaded.
+The sidecars run fixed graphs, so some options are rejected instead of being silently ignored. With `--coreml-diffusion`, a generation with circular padding (`--circular`, `--circularx`, `--circulary`) or any LoRA fails with an error. FLUX.2 reference editing requires its own denoiser export. With `--coreml-tae`, circular padding, tiling and encoding use the ggml tiny autoencoder, which stays loaded.
 
 CFG with a scale above 1 uses the pipeline's batched CFG (`--batched-cfg`, on by default): a UNet exported with `--batch 2` takes both passes in one call, and a batch-1 UNet runs them one after the other.
 
@@ -200,7 +200,9 @@ sd-cli --diffusion-model flux-2-klein-4b-Q8_0.gguf --vae flux2-vae.safetensors -
        -W 512 -H 512 --steps 4 --cfg-scale 1 -p "a lovely cat sitting on a wooden bench in a sunny garden"
 ```
 
-Each chunk loads only the weights it uses; converting one peaks at 9-12 GB of memory and takes about 3 minutes on an M2. `--diffusion-model` is still needed for the model's metadata, but its weights are not loaded. The first load on a device compiles the chunks for the ANE (one to two minutes on an M2); later loads take about 2 s. Text-to-image only: reference images, LoRAs and sizes the chunks were not exported for fail with an error.
+Each chunk loads only the weights it uses; converting one peaks at 9-12 GB of memory and takes about 3 minutes on an M2. `--diffusion-model` is still needed for the model's metadata, but its weights are not loaded. The first load on a device compiles the chunks for the ANE (one to two minutes on an M2); later loads take about 2 s. LoRAs and sizes the chunks were not exported for fail with an error.
+
+For `--ref-image` editing, add `--reference` to the export command for all five chunks and write them to a separate directory. Point `--coreml-diffusion` at that directory and pass one reference image the same size as the output. The reference export uses FLUX.2's default increasing reference positions. The original export supports text-to-image and `--init-img` generation.
 
 `--sizes 512x512,1024x1024` (multiples of 16) exports every chunk with one function per size (`flux_<W>x<H>`), as for the UNet [below](#several-sizes-in-one-file): the sizes share one copy of the weights, so the folder stays about the same size. Only the first chunk reads the fixture, for its example values at the fixture's size; the text length (512 tokens) is the same at every size. sd-cli picks the function that matches `-W`/`-H`, loads it when a generation at that size starts and releases the one used before, so one size's ANE programs are resident at a time; each size costs its own ANE compile on first use. Give the TAEF2 decoder the same sizes (`convert_tae_decoder.py --size 512x512,1024x1024`). coremltools' `save_multifunction` cannot merge iOS 17 palettized models as it is, so the script merges them with a patched copy of its loader and writer (see `save_multifunction` in the script).
 

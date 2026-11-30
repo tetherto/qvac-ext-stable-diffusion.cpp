@@ -18,9 +18,10 @@
 
 // One fixed-shape denoiser. A multifunction model has one per resolution, all sharing the same weights.
 struct FluxFunction {
-    std::string name;                           // empty for a single-function model
-    NSArray<NSNumber*>* __strong latent = nil;  // the latent shape it takes
-    NSArray<MLModel*>* __strong stages  = nil;  // one per chunk, loaded on first use
+    std::string name;
+    NSArray<NSNumber*>* __strong latent    = nil;
+    NSArray<NSNumber*>* __strong reference = nil;
+    NSArray<MLModel*>* __strong stages     = nil;
 };
 
 struct FluxCoreMLModel {
@@ -78,7 +79,7 @@ namespace flux_coreml_detail {
     }
 
     bool is_engine_input(NSString* name) {
-        for (NSString* engine in @[ @"latent", @"timesteps", @"context", @"pooled", @"guidance" ]) {
+        for (NSString* engine in @[ @"latent", @"timesteps", @"context", @"pooled", @"guidance", @"reference_latent" ]) {
             if ([name isEqualToString:engine])
                 return true;
         }
@@ -88,7 +89,7 @@ namespace flux_coreml_detail {
     // Every chunk input must be an engine input or an earlier chunk's output, and the last chunk returns output.
     bool check_stages(const std::vector<MLModelDescription*>& stages, const std::string& label, std::string* error) {
         NSMutableSet<NSString*>* available =
-            [NSMutableSet setWithArray:@[ @"latent", @"timesteps", @"context", @"pooled", @"guidance" ]];
+            [NSMutableSet setWithArray:@[ @"latent", @"timesteps", @"context", @"pooled", @"guidance", @"reference_latent" ]];
         for (size_t i = 0; i < stages.size(); ++i) {
             if (stages[i] == nil) {
                 *error = label + ": chunk " + std::to_string(i + 1) + " has no such function";
@@ -122,11 +123,11 @@ namespace flux_coreml_detail {
         return true;
     }
 
-    NSArray<NSNumber*>* latent_shape(const std::vector<MLModelDescription*>& stages) {
+    NSArray<NSNumber*>* input_shape(const std::vector<MLModelDescription*>& stages, NSString* name) {
         for (MLModelDescription* stage : stages) {
-            MLFeatureDescription* latent = stage.inputDescriptionsByName[@"latent"];
-            if (latent)
-                return latent.multiArrayConstraint.shape;
+            MLFeatureDescription* input = stage.inputDescriptionsByName[name];
+            if (input)
+                return input.multiArrayConstraint.shape;
         }
         return nil;
     }
@@ -164,8 +165,9 @@ namespace flux_coreml_detail {
         }
         if (!check_stages(descriptions, "Core ML FLUX.2 model", error))
             return false;
-        f.latent = latent_shape(descriptions);
-        f.stages = stages;
+        f.latent    = input_shape(descriptions, @"latent");
+        f.reference = input_shape(descriptions, @"reference_latent");
+        f.stages    = stages;
         if (!f.name.empty())
             LOG_INFO("coreml flux: loaded %s (%s) in %.2f s", f.name.c_str(), size_name(f.latent).c_str(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
@@ -225,8 +227,9 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
             if (!flux_coreml_detail::check_stages(stages, "Core ML FLUX.2 function " + name, error))
                 return nullptr;
             FluxFunction f;
-            f.name   = name;
-            f.latent = flux_coreml_detail::latent_shape(stages);
+            f.name      = name;
+            f.latent    = flux_coreml_detail::input_shape(stages, @"latent");
+            f.reference = flux_coreml_detail::input_shape(stages, @"reference_latent");
             result->functions.push_back(f);
         }
         if (result->functions.empty()) {
@@ -254,7 +257,8 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
                          const FluxCoreMLTensor* pooled,
                          const FluxCoreMLTensor* guidance,
                          float* output,
-                         std::string* error) {
+                         std::string* error,
+                         const FluxCoreMLTensor* reference) {
     @autoreleasepool {
         if (!model || !output) {
             *error = "Core ML model or output is missing";
@@ -264,14 +268,25 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
         std::lock_guard<std::mutex> lock(model->prediction_mutex);
         FluxFunction* function = nullptr;
         for (FluxFunction& f : model->functions) {
-            if (flux_coreml_detail::matches_shape(f.latent, latent.ne))
+            const bool reference_matches = reference ? flux_coreml_detail::matches_shape(f.reference, reference->ne)
+                                                     : f.reference == nil;
+            if (reference_matches && flux_coreml_detail::matches_shape(f.latent, latent.ne)) {
                 function = &f;
+                break;
+            }
         }
         if (!function) {
             *error = "no Core ML function for a " + std::to_string(latent.ne[0] * 16) + "x" +
-                     std::to_string(latent.ne[1] * 16) + " image; the model has:";
-            for (const FluxFunction& f : model->functions)
+                     std::to_string(latent.ne[1] * 16) + " image";
+            if (reference)
+                *error += " and a " + std::to_string(reference->ne[0] * 16) + "x" +
+                          std::to_string(reference->ne[1] * 16) + " reference";
+            *error += "; the model has:";
+            for (const FluxFunction& f : model->functions) {
                 *error += " " + flux_coreml_detail::size_name(f.latent);
+                if (f.reference)
+                    *error += "+reference:" + flux_coreml_detail::size_name(f.reference);
+            }
             return false;
         }
         if (!function->stages && !flux_coreml_detail::load_function(model, *function, error))
@@ -300,6 +315,8 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
                         tensor = pooled;
                     else if ([name isEqualToString:@"guidance"])
                         tensor = guidance;
+                    else if ([name isEqualToString:@"reference_latent"])
+                        tensor = reference;
                     if (!tensor || !tensor->data) {
                         *error = "Core ML model requires an unavailable input: ";
                         *error += name.UTF8String;
