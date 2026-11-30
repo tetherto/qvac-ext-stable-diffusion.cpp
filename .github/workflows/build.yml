@@ -243,14 +243,11 @@ jobs:
             platform: linux/arm64
             runner: ubuntu-24.04-arm
             tag-suffix: "-spark"
-            # TODO(QVAC-28020): Enable cuDNN in the Spark build and at runtime
-            # once redistribution of the cuDNN runtime in this image is cleared.
             build-args: |
               CUDA_VERSION=13.0.0
               UBUNTU_VERSION=24.04
               CUDA_ARCHITECTURES=121a-real
               GGML_CUDA_FA_ALL_QUANTS=ON
-              GGML_CUDA_CUDNN_SDPA=OFF
               GGML_CUDA_ENABLE_DYNAMIC_CPU_BACKENDS=OFF
 
     env:

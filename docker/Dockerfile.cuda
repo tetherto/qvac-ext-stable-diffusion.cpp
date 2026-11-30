@@ -1,7 +1,5 @@
 ARG CUDA_VERSION=12.6.3
 ARG UBUNTU_VERSION=24.04
-ARG GGML_CUDA_CUDNN_SDPA=OFF
-ARG CUDNN_VERSION=9.19.0.56-1
 
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
 
@@ -26,16 +24,6 @@ ARG CUDACXX=/usr/local/cuda/bin/nvcc
 ARG CUDA_ARCHITECTURES=""
 ARG GGML_CUDA_FA_ALL_QUANTS=""
 ARG GGML_CUDA_ENABLE_DYNAMIC_CPU_BACKENDS=ON
-ARG GGML_CUDA_CUDNN_SDPA
-ARG CUDNN_VERSION
-
-RUN if [ "${GGML_CUDA_CUDNN_SDPA}" = "ON" ]; then \
-        apt-get update && \
-        apt-get install -y --no-install-recommends "libcudnn9-dev-cuda-13=${CUDNN_VERSION}" && \
-        rm -rf /var/lib/apt/lists/* && \
-        git clone --depth 1 --branch v1.19.0 https://github.com/NVIDIA/cudnn-frontend.git /opt/cudnn-frontend && \
-        test "$(git -C /opt/cudnn-frontend rev-parse HEAD)" = df73764adb98b7445b77662ce07b1ea434c8f3ee; \
-    fi
 
 RUN set -- \
         -DSD_CUDA=ON; \
@@ -55,10 +43,6 @@ RUN set -- \
     if [ -n "${GGML_CUDA_FA_ALL_QUANTS}" ]; then \
         set -- "$@" "-DGGML_CUDA_FA_ALL_QUANTS=${GGML_CUDA_FA_ALL_QUANTS}"; \
     fi; \
-    if [ "${GGML_CUDA_CUDNN_SDPA}" = "ON" ]; then \
-        export CUDNN_FRONTEND_ROOT=/opt/cudnn-frontend; \
-        set -- "$@" -DGGML_CUDA_CUDNN_SDPA=ON -DGGML_CUDA_GRAPHS=OFF; \
-    fi; \
     cmake . -B ./build "$@"
 RUN cmake --build ./build --config Release -j$(nproc) && \
     if [ -f ggml/src/ggml-cuda/vendors/cutlass/LICENSE.txt ]; then \
@@ -67,15 +51,8 @@ RUN cmake --build ./build --config Release -j$(nproc) && \
 
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
 
-ARG GGML_CUDA_CUDNN_SDPA
-ARG CUDNN_VERSION
-
-RUN set -- libgomp1; \
-    if [ "${GGML_CUDA_CUDNN_SDPA}" = "ON" ]; then \
-        set -- "$@" "libcudnn9-cuda-13=${CUDNN_VERSION}" cuda-nvrtc-13-0; \
-    fi; \
-    apt-get update && \
-    apt-get install --yes --no-install-recommends "$@" && \
+RUN apt-get update && \
+    apt-get install --yes --no-install-recommends libgomp1 && \
     apt-get clean
 
 COPY --from=build /sd.cpp/build/bin /sd.cpp/bin

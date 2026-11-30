@@ -136,18 +136,6 @@ In a server request, set `cache_mode` to `easycache` and `cache_option` to
 Use `--cache-mode disabled` in the CLI or `"cache_mode": "disabled"` in a server
 request to turn off caching explicitly.
 
-To opt into cuDNN, select a GGML source with Spark cuDNN support and configure
-with `SD_CUDA=ON`, `GGML_CUDA_CUDNN_SDPA=ON` and `GGML_CUDA_GRAPHS=OFF`. Set
-`CUDNN_ROOT` to the cuDNN 9 SDK and `CUDNN_FRONTEND_ROOT` to the cuDNN frontend
-checkout. With a cuDNN-enabled build, set `GGML_CUDA_H3_CUDNN_SDPA=1` when
-launching the CLI or server. BF16 projections and EasyCache work with either
-attention backend.
-
-The standard Spark image uses `GGML_CUDA_CUDNN_SDPA=OFF`. For an optional
-container build, use the Spark build arguments with `CUDA_VERSION=13.0.0`,
-`CUDA_ARCHITECTURES=121a-real`, `GGML_CUDA_ENABLE_DYNAMIC_CPU_BACKENDS=OFF`,
-and `GGML_CUDA_CUDNN_SDPA=ON`. Set `GGML_CUDA_H3_CUDNN_SDPA=1` when running it.
-
 ## Strix ROCm (gfx1151)
 
 Build with the [ROCm instructions](build.md#build-with-hipblas) and target `gfx1151` for
