@@ -109,8 +109,16 @@ frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
 
 ## NVIDIA DGX Spark (GB10)
 
-The Spark build defaults to native CUDA attention, BF16 cuBLAS with FP32
-accumulation for the main MiniMax-H3 Q4_K projections, and EasyCache with
+With a GGML revision that includes Spark FlashAttention, an ARM64 CUDA build
+targeting `121a-real` selects the FlashAttention kernel by default for eligible
+MiniMax-H3 self-attention on a single GB10. Unsupported attention operations
+use the standard GGML CUDA kernels. Use `GGML_CUDA_H3_FLASH_ATTN=0` at runtime
+to select standard GGML attention, or `-DGGML_CUDA_H3_FLASH_ATTN=OFF` at build
+time to skip the FlashAttention and CUTLASS source downloads. Use
+`-DGGML_CUDA_GRAPHS=OFF` for the qualified Spark configuration.
+
+The Spark preset also selects BF16 cuBLAS with FP32 accumulation for the main
+MiniMax-H3 Q4_K projections and EasyCache with
 `threshold=0.40,start=0.10,end=0.90` on a single GB10.
 The EasyCache preset applies when cache settings are omitted and Flash
 Attention is enabled. The tested configuration uses the full FL2VA model
