@@ -1650,16 +1650,26 @@ namespace sd::pipeline {
         return ok;
     }
 
-    static bool use_spark_h3_cache_default(StableDiffusionGGML* sd) {
-        if (!sd_version_is_minimax_h3(sd->version)) {
-            return false;
-        }
-        const auto backends = sd->backend_manager.runtime_backends(SDBackendModule::DIFFUSION);
-        if (backends.size() != 1 || !sd_backend_is(backends.front(), "CUDA")) {
+    static bool use_spark_h3_cache_default(SDVersion version, const std::vector<ggml_backend_t>& backends) {
+        if (!sd_version_is_minimax_h3(version) || backends.size() != 1 || !sd_backend_is(backends.front(), "CUDA")) {
             return false;
         }
         const char* description = ggml_backend_dev_description(ggml_backend_get_device(backends.front()));
         return description != nullptr && std::strcmp(description, "NVIDIA GB10") == 0;
+    }
+
+    void resolve_auto_video_cache(sd_cache_params_t& cache, SDVersion version,
+                                  const std::vector<ggml_backend_t>& backends) {
+        constexpr float spark_easycache_threshold = 0.40f;
+        constexpr float spark_easycache_start     = 0.10f;
+        constexpr float spark_easycache_end       = 0.90f;
+        cache.mode = SD_CACHE_DISABLED;
+        if (use_spark_h3_cache_default(version, backends)) {
+            cache.mode            = SD_CACHE_EASYCACHE;
+            cache.reuse_threshold = spark_easycache_threshold;
+            cache.start_percent   = spark_easycache_start;
+            cache.end_percent     = spark_easycache_end;
+        }
     }
 
     bool generate_video(StableDiffusionGGML* sd,
@@ -1697,13 +1707,7 @@ namespace sd::pipeline {
         sd_vid_gen_params                    = &processed_params;
         auto& cache                          = processed_params.cache;
         if (cache.mode == SD_CACHE_AUTO) {
-            cache.mode = SD_CACHE_DISABLED;
-            if (use_spark_h3_cache_default(sd)) {
-                cache.mode            = SD_CACHE_EASYCACHE;
-                cache.reuse_threshold = 0.40f;
-                cache.start_percent   = 0.10f;
-                cache.end_percent     = 0.90f;
-            }
+            resolve_auto_video_cache(cache, sd->version, sd->backend_manager.runtime_backends(SDBackendModule::DIFFUSION));
         }
 
         GenerationRequest request(sd, sd_vid_gen_params);

@@ -109,11 +109,15 @@ frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
 
 ## NVIDIA DGX Spark (GB10)
 
-With a GGML revision that includes Spark FlashAttention, an ARM64 CUDA build
-targeting `121a-real` includes the optimized kernel for eligible MiniMax-H3
-self-attention on a single GB10. Use `-DGGML_CUDA_GRAPHS=OFF` for the tested
-configuration. Set `-DGGML_CUDA_H3_FLASH_ATTN=OFF` at build time to omit the
-FlashAttention and CUTLASS source downloads.
+To build Spark FlashAttention, select a GGML revision that supports it. On an
+ARM64 CUDA build targeting `121a-real`, pass `-DGGML_CUDA_H3_FLASH_ATTN=ON` to
+include the pinned FlashAttention and CUTLASS sources. The Spark image sets
+this option. Standalone builds default to standard GGML CUDA kernels without
+the dependency downloads. Use `-DGGML_CUDA_GRAPHS=OFF` for the tested configuration.
+
+For offline builds with Spark FlashAttention enabled, set
+`FETCHCONTENT_SOURCE_DIR_GGML_SPARK_FLASH` and
+`FETCHCONTENT_SOURCE_DIR_GGML_SPARK_CUTLASS` to the unpacked pinned sources.
 
 MiniMax-H3 video requests using a single NVIDIA GB10 CUDA device default to
 EasyCache with a threshold of `0.40` over the `0.10` to `0.90` sampling window.

@@ -68,6 +68,9 @@ namespace sd::pipeline {
                         int* fps_out,
                         nlohmann::json* info_out = nullptr);
 
+    void resolve_auto_video_cache(sd_cache_params_t& cache, SDVersion version,
+                                  const std::vector<ggml_backend_t>& backends);
+
     sd::Tensor<float> upscale_ltx_spatial_video_latent(StableDiffusionGGML* sd,
                                                        const char* model_path,
                                                        const sd::Tensor<float>& packed_latent,

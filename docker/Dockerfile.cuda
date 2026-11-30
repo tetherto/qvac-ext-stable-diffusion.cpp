@@ -23,6 +23,7 @@ COPY . .
 ARG CUDACXX=/usr/local/cuda/bin/nvcc
 ARG CUDA_ARCHITECTURES=""
 ARG GGML_CUDA_FA_ALL_QUANTS=""
+ARG GGML_CUDA_H3_FLASH_ATTN=""
 ARG GGML_CUDA_ENABLE_DYNAMIC_CPU_BACKENDS=ON
 
 RUN set -- \
@@ -42,6 +43,9 @@ RUN set -- \
     fi; \
     if [ -n "${GGML_CUDA_FA_ALL_QUANTS}" ]; then \
         set -- "$@" "-DGGML_CUDA_FA_ALL_QUANTS=${GGML_CUDA_FA_ALL_QUANTS}"; \
+    fi; \
+    if [ -n "${GGML_CUDA_H3_FLASH_ATTN}" ]; then \
+        set -- "$@" "-DGGML_CUDA_H3_FLASH_ATTN=${GGML_CUDA_H3_FLASH_ATTN}"; \
     fi; \
     cmake . -B ./build "$@"
 RUN cmake --build ./build --config Release -j$(nproc) && \
