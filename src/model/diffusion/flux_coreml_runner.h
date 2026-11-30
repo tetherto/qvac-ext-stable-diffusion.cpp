@@ -209,8 +209,8 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
             const sd::Tensor<float>* reference_tensor = nullptr;
             if (params.ref_image_params.pass_to_dit && params.ref_latents && !params.ref_latents->empty()) {
                 if (params.ref_latents->size() != 1 ||
-                    params.ref_image_params.ref_index_mode != Rope::RefIndexMode::INCREASE) {
-                    LOG_ERROR("Core ML FLUX.2 requires one reference image with increasing reference positions");
+                    params.ref_image_params.ref_index_mode == Rope::RefIndexMode::DECREASE) {
+                    LOG_ERROR("Core ML FLUX.2 requires one reference image with fixed or increasing reference positions");
                     return {};
                 }
                 reference_tensor = &params.ref_latents->front();
