@@ -7,14 +7,21 @@ They have the I/O of the real sidecars but a few ops each, with outputs test_cor
          or text_embeds (P values) followed by time_ids (K values); time_ids use V[k] = 0.001 * (k + 1)
          unet_chunks/ computes the same as unet_b1 in two chunks: unet_chunk1 returns 0.5 * sample + 0.001 * timestep,
          unet_chunk2 takes that and encoder_hidden_states
-  tae:   image = nearest 8x upsampling of latent channels 0..2
+  flux:  output = 0.5 * latent + sum_{t,d} context[0, 0, t, d] * W[t, d] + 0.001 * timesteps (FLUX.2 sidecar I/O:
+         latent [1, C, H, W], timesteps [1, 1, 1, 1], context [1, 1, T, D]); flux_chunks/ computes it in two chunks
+         that pass an fp16 tensor between them; flux_multi/ is flux_chunks/ as a multifunction model with functions
+         flux_128x128 (latent 8x8) and flux_256x128 (latent 16 wide, 8 high)
+  tae:   image = nearest 8x upsampling of latent channels 0..2 (tae_x16: 16x, the scale of TAEF2); tae_multi is tae
+         as a multifunction model with functions for 8x8 and 16x8 latents
 
   python tests/coreml/make_fixtures.py OUT_DIR
 
 pip install coremltools==8.3.0 numpy==1.26.4 (no torch needed)
 """
 
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import coremltools as ct
@@ -95,14 +102,64 @@ def unet_chunks():
                        minimum_deployment_target=ct.target.iOS17) for p in (chunk1, chunk2)]
 
 
-def tae(scale):
-    @mb.program(input_specs=[mb.TensorSpec((1, C, H, W), types.fp32)], opset_version=ct.target.iOS17)
+def flux_body(latent, timesteps, context):
+    c = mb.reduce_sum(x=mb.mul(x=context, y=weights(False)[None]), axes=[1, 2, 3], keep_dims=True)
+    return mb.add(x=mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=c), y=mb.mul(x=timesteps, y=np.float32(0.001)),
+                  name="output")
+
+
+FLUX_SPECS = {"latent": (1, C, H, W), "timesteps": (1, 1, 1, 1), "context": (1, 1, T, D)}
+
+
+def flux():
+    @mb.program(input_specs=[mb.TensorSpec(s, types.fp32) for s in FLUX_SPECS.values()], opset_version=ct.target.iOS17)
+    def prog(latent, timesteps, context):
+        return flux_body(latent, timesteps, context)
+
+    return ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
+                      minimum_deployment_target=ct.target.iOS17)
+
+
+def flux_chunks(h=H, w=W):
+    """flux() in two chunks, like the exported denoiser: chunk2 takes chunk1's fp16 output and an engine input."""
+
+    @mb.program(input_specs=[mb.TensorSpec((1, C, h, w), types.fp32),
+                             mb.TensorSpec(FLUX_SPECS["timesteps"], types.fp32)], opset_version=ct.target.iOS17)
+    def chunk1(latent, timesteps):
+        x = mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=mb.mul(x=timesteps, y=np.float32(0.001)))
+        return mb.cast(x=x, dtype="fp16", name="hidden")
+
+    @mb.program(input_specs=[mb.TensorSpec((1, C, h, w), types.fp16),
+                             mb.TensorSpec(FLUX_SPECS["context"], types.fp32)], opset_version=ct.target.iOS17)
+    def chunk2(hidden, context):
+        c = mb.reduce_sum(x=mb.mul(x=context, y=weights(False)[None]), axes=[1, 2, 3], keep_dims=True)
+        return mb.add(x=mb.cast(x=hidden, dtype="fp32"), y=c, name="output")
+
+    return [ct.convert(p, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
+                       minimum_deployment_target=ct.target.iOS17) for p in (chunk1, chunk2)]
+
+
+def tae(scale, h=H, w=W):
+    @mb.program(input_specs=[mb.TensorSpec((1, C, h, w), types.fp32)], opset_version=ct.target.iOS17)
     def prog(latent):
-        rgb = mb.slice_by_index(x=latent, begin=[0, 0, 0, 0], end=[1, 3, H, W])
+        rgb = mb.slice_by_index(x=latent, begin=[0, 0, 0, 0], end=[1, 3, h, w])
         return mb.upsample_nearest_neighbor(x=rgb, scale_factor_height=scale, scale_factor_width=scale, name="image")
 
     return ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
                       minimum_deployment_target=ct.target.iOS17)
+
+
+def save_multifunction(functions, path):
+    """Saves {function name: model} as one multifunction model at path."""
+    with tempfile.TemporaryDirectory() as tmp:
+        desc = ct.utils.MultiFunctionDescriptor()
+        for name, model in functions.items():
+            part = f"{tmp}/{name}.mlpackage"
+            model.save(part)
+            desc.add_function(part, src_function_name="main", target_function_name=name)
+        desc.default_function_name = next(iter(functions))
+        shutil.rmtree(path, ignore_errors=True)
+        ct.utils.save_multifunction(desc, str(path))
 
 
 def main():
@@ -116,13 +173,25 @@ def main():
         "unet_y_b1.mlpackage": unet(1, vector="y"),
         "unet_text_time_b2.mlpackage": unet(2, dtype=types.fp16, channels_first=True, vector="text_time"),
         "tae.mlpackage": tae(8),
-        "tae_wrong_scale.mlpackage": tae(4),  # [1, 4, 8, 8] -> [1, 3, 32, 32]: not a tiny decoder's 8x
+        "tae_x16.mlpackage": tae(16),
+        "tae_wrong_scale.mlpackage": tae(4),  # [1, 4, 8, 8] -> [1, 3, 32, 32]: neither 8x nor 16x
     }
     for i, model in enumerate(unet_chunks()):
         fixtures[f"unet_chunks/unet_chunk{i + 1}.mlpackage"] = model
+    fixtures["flux.mlpackage"] = flux()
+    for i, model in enumerate(flux_chunks()):
+        fixtures[f"flux_chunks/chunk{i + 1}.mlpackage"] = model
+    sizes = {"flux_128x128": (H, W), "flux_256x128": (H, 2 * W)}
+    multi = [flux_chunks(h, w) for h, w in sizes.values()]
+    for i in range(2):
+        fixtures[f"flux_multi/chunk{i + 1}.mlpackage"] = {name: chunks[i] for name, chunks in zip(sizes, multi)}
+    fixtures["tae_multi.mlpackage"] = {"tae_64x64": tae(8), "tae_128x64": tae(8, H, 2 * W)}
     for name, model in fixtures.items():
         (out / name).parent.mkdir(parents=True, exist_ok=True)
-        model.save(str(out / name))
+        if isinstance(model, dict):
+            save_multifunction(model, out / name)
+        else:
+            model.save(str(out / name))
         print(f"wrote {out / name}")
 
 
