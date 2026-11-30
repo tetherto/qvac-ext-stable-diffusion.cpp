@@ -115,19 +115,23 @@ self-attention on a single GB10. Use `-DGGML_CUDA_GRAPHS=OFF` for the tested
 configuration. Set `-DGGML_CUDA_H3_FLASH_ATTN=OFF` at build time to omit the
 FlashAttention and CUTLASS source downloads.
 
-The runtime default uses standard GGML CUDA attention and the regular Q4_K
-projections. Video requests default to uncached sampling. The Spark performance
-configuration is opt-in because it can change video and stereo audio output.
-To select the tested configuration, use all three settings below. The benchmark
-used the full FL2VA model and both original VAEs.
+MiniMax-H3 video requests using a single NVIDIA GB10 CUDA device default to
+EasyCache with a threshold of `0.40` over the `0.10` to `0.90` sampling window.
+EasyCache can change the rendered frames and stereo audio. Explicit cache
+settings take precedence over the default.
+
+Standard GGML CUDA attention and regular Q4_K projections are the default. To
+reproduce the benchmark using the full FL2VA model and original VAEs, also set:
 
 - Set `GGML_CUDA_H3_FLASH_ATTN=1` to use the optimized FlashAttention kernel
   for eligible operations.
 - Set `GGML_CUDA_H3_BF16_PROJECTIONS=1` to use BF16 cuBLAS with FP32
   accumulation for the main Q4_K projections.
-- Pass `--cache-mode easycache --cache-option threshold=0.40,start=0.10,end=0.90`
-  to the CLI. In a server request, set `cache_mode` to `easycache` and
-  `cache_option` to `threshold=0.40,start=0.10,end=0.90`.
+
+To request the same cache settings explicitly, pass
+`--cache-mode easycache --cache-option threshold=0.40,start=0.10,end=0.90`.
+In a server request, set `cache_mode` to `easycache` and `cache_option` to
+`threshold=0.40,start=0.10,end=0.90`.
 
 Use `--cache-mode disabled` in the CLI or `"cache_mode": "disabled"` in a server
 request to turn off caching explicitly.

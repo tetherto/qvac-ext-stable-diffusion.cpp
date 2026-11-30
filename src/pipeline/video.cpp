@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <utility>
 
 #include "conditioning/wan_audio.h"
+#include "core/ggml_extend_backend.h"
 #include "core/rng.hpp"
 #include "core/rng_philox.hpp"
 #include "diffusion_engine.h"
@@ -1648,6 +1650,18 @@ namespace sd::pipeline {
         return ok;
     }
 
+    static bool use_spark_h3_cache_default(StableDiffusionGGML* sd) {
+        if (!sd_version_is_minimax_h3(sd->version)) {
+            return false;
+        }
+        const auto backends = sd->backend_manager.runtime_backends(SDBackendModule::DIFFUSION);
+        if (backends.size() != 1 || !sd_backend_is(backends.front(), "CUDA")) {
+            return false;
+        }
+        const char* description = ggml_backend_dev_description(ggml_backend_get_device(backends.front()));
+        return description != nullptr && std::strcmp(description, "NVIDIA GB10") == 0;
+    }
+
     bool generate_video(StableDiffusionGGML* sd,
                         const sd_vid_gen_params_t* sd_vid_gen_params,
                         sd_image_t** frames_out,
@@ -1679,6 +1693,19 @@ namespace sd::pipeline {
             }
         }
 
+        sd_vid_gen_params_t processed_params = *sd_vid_gen_params;
+        sd_vid_gen_params                    = &processed_params;
+        auto& cache                          = processed_params.cache;
+        if (cache.mode == SD_CACHE_AUTO) {
+            cache.mode = SD_CACHE_DISABLED;
+            if (use_spark_h3_cache_default(sd)) {
+                cache.mode            = SD_CACHE_EASYCACHE;
+                cache.reuse_threshold = 0.40f;
+                cache.start_percent   = 0.10f;
+                cache.end_percent     = 0.90f;
+            }
+        }
+
         GenerationRequest request(sd, sd_vid_gen_params);
         if (!request.valid) {
             return false;
@@ -1706,10 +1733,8 @@ namespace sd::pipeline {
         sd->vae_tiling_params = sd_vid_gen_params->vae_tiling_params;
         sd->apply_circular_axes(sd_vid_gen_params->circular_x, sd_vid_gen_params->circular_y);
         sd::ImagePreprocessor preprocessing(sd_vid_gen_params->image_preprocess.rules);
-        sd_vid_gen_params_t processed_params = *sd_vid_gen_params;
         if (!preprocessing.prepare_inputs(processed_params, request.width, request.height))
             return false;
-        sd_vid_gen_params = &processed_params;
         if (fps_out != nullptr) {
             *fps_out = request.fps;
         }

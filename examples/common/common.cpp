@@ -3050,7 +3050,9 @@ sd_vid_gen_params_t SDGenerationParams::to_sd_vid_gen_params_t() {
     params.fps                       = fps;
     params.vace_strength             = vace_strength;
     params.vae_tiling_params         = vae_tiling_params;
-    params.cache                     = cache_params;
+    if (!cache_mode.empty() || !cache_option.empty()) {
+        params.cache = cache_params;
+    }
     params.hires.enabled             = hires_enabled;
     params.hires.upscaler            = resolved_hires_upscaler;
     params.hires.model_path          = hires_upscaler_model_path.empty() ? nullptr : hires_upscaler_model_path.c_str();

@@ -659,6 +659,7 @@ void sd_vid_gen_params_init(sd_vid_gen_params_t* sd_vid_gen_params) {
     sd_vid_gen_params->circular_y                            = false;
     sd_vid_gen_params->ref_image_args                        = "";
     sd_cache_params_init(&sd_vid_gen_params->cache);
+    sd_vid_gen_params->cache.mode = SD_CACHE_AUTO;
 }
 
 struct sd_ctx_t {
