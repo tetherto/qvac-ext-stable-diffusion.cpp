@@ -1648,25 +1648,6 @@ namespace sd::pipeline {
         return ok;
     }
 
-    static bool use_spark_h3_cache_default(StableDiffusionGGML* sd) {
-        if (!sd_version_is_minimax_h3(sd->version)) {
-            return false;
-        }
-        const auto backends = sd->backend_manager.runtime_backends(SDBackendModule::DIFFUSION);
-        if (backends.size() != 1) {
-            return false;
-        }
-        const auto device = ggml_backend_get_device(backends.front());
-        const auto reg    = device ? ggml_backend_dev_backend_reg(device) : nullptr;
-        if (!reg) {
-            return false;
-        }
-        using IsDgxSpark        = bool (*)(ggml_backend_dev_t);
-        const auto is_dgx_spark = reinterpret_cast<IsDgxSpark>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_is_dgx_spark"));
-        return is_dgx_spark && is_dgx_spark(device) && sd->flash_attention_for(SDBackendModule::DIFFUSION);
-    }
-
     bool generate_video(StableDiffusionGGML* sd,
                         const sd_vid_gen_params_t* sd_vid_gen_params,
                         sd_image_t** frames_out,
@@ -1676,19 +1657,6 @@ namespace sd::pipeline {
                         nlohmann::json* info_out) {
         if (info_out)
             *info_out = nlohmann::json();
-
-        sd_vid_gen_params_t processed_params = *sd_vid_gen_params;
-        sd_vid_gen_params                    = &processed_params;
-        if (processed_params.cache.mode == SD_CACHE_AUTO) {
-            processed_params.cache.mode = SD_CACHE_DISABLED;
-            if (use_spark_h3_cache_default(sd)) {
-                processed_params.cache.mode            = SD_CACHE_EASYCACHE;
-                processed_params.cache.reuse_threshold = 0.40f;
-                processed_params.cache.start_percent   = 0.10f;
-                processed_params.cache.end_percent     = 0.90f;
-            }
-        }
-
         const auto reference_inputs = sd::validate_ltx_reference_inputs(
             sd_vid_gen_params->reference_images,
             sd_vid_gen_params->reference_images_count);
@@ -1738,8 +1706,10 @@ namespace sd::pipeline {
         sd->vae_tiling_params = sd_vid_gen_params->vae_tiling_params;
         sd->apply_circular_axes(sd_vid_gen_params->circular_x, sd_vid_gen_params->circular_y);
         sd::ImagePreprocessor preprocessing(sd_vid_gen_params->image_preprocess.rules);
+        sd_vid_gen_params_t processed_params = *sd_vid_gen_params;
         if (!preprocessing.prepare_inputs(processed_params, request.width, request.height))
             return false;
+        sd_vid_gen_params = &processed_params;
         if (fps_out != nullptr) {
             *fps_out = request.fps;
         }

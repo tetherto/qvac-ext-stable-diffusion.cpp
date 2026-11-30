@@ -110,24 +110,27 @@ frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
 ## NVIDIA DGX Spark (GB10)
 
 With a GGML revision that includes Spark FlashAttention, an ARM64 CUDA build
-targeting `121a-real` selects the FlashAttention kernel by default for eligible
-MiniMax-H3 self-attention on a single GB10. Unsupported attention operations
-use the standard GGML CUDA kernels. Use `GGML_CUDA_H3_FLASH_ATTN=0` at runtime
-to select standard GGML attention, or `-DGGML_CUDA_H3_FLASH_ATTN=OFF` at build
-time to skip the FlashAttention and CUTLASS source downloads. Use
-`-DGGML_CUDA_GRAPHS=OFF` for the qualified Spark configuration.
+targeting `121a-real` includes the optimized kernel for eligible MiniMax-H3
+self-attention on a single GB10. Use `-DGGML_CUDA_GRAPHS=OFF` for the tested
+configuration. Set `-DGGML_CUDA_H3_FLASH_ATTN=OFF` at build time to omit the
+FlashAttention and CUTLASS source downloads.
 
-The Spark preset also selects BF16 cuBLAS with FP32 accumulation for the main
-MiniMax-H3 Q4_K projections and EasyCache with
-`threshold=0.40,start=0.10,end=0.90` on a single GB10.
-The EasyCache preset applies when cache settings are omitted and Flash
-Attention is enabled. The tested configuration uses the full FL2VA model
-and both original VAEs.
+The runtime default uses standard GGML CUDA attention and the regular Q4_K
+projections. Video requests default to uncached sampling. The Spark performance
+configuration is opt-in because it can change video and stereo audio output.
+To select the tested configuration, use all three settings below. The benchmark
+used the full FL2VA model and both original VAEs.
+
+- Set `GGML_CUDA_H3_FLASH_ATTN=1` to use the optimized FlashAttention kernel
+  for eligible operations.
+- Set `GGML_CUDA_H3_BF16_PROJECTIONS=1` to use BF16 cuBLAS with FP32
+  accumulation for the main Q4_K projections.
+- Pass `--cache-mode easycache --cache-option threshold=0.40,start=0.10,end=0.90`
+  to the CLI. In a server request, set `cache_mode` to `easycache` and
+  `cache_option` to `threshold=0.40,start=0.10,end=0.90`.
 
 Use `--cache-mode disabled` in the CLI or `"cache_mode": "disabled"` in a server
-request to run without EasyCache. In the C API, `sd_vid_gen_params_init` selects
-`SD_CACHE_AUTO`. Set `cache.mode` to `SD_CACHE_DISABLED` for an uncached request.
-Set `GGML_CUDA_H3_BF16_PROJECTIONS=0` to use the regular Q4_K projections.
+request to turn off caching explicitly.
 
 To opt into cuDNN, select a GGML source with Spark cuDNN support and configure
 with `SD_CUDA=ON`, `GGML_CUDA_CUDNN_SDPA=ON` and `GGML_CUDA_GRAPHS=OFF`. Set

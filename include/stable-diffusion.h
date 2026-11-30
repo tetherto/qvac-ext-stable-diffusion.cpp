@@ -380,7 +380,6 @@ enum sd_cache_mode_t {
     SD_CACHE_TAYLORSEER,
     SD_CACHE_CACHE_DIT,
     SD_CACHE_SPECTRUM,
-    SD_CACHE_AUTO,
 };
 
 typedef struct {
