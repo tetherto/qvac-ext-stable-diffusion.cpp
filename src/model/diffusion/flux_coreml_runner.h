@@ -81,11 +81,15 @@ inline bool capture_flux_call(const char* directory, const DiffusionParams& para
     return static_cast<bool>(file);
 }
 
+inline const char* flux_coreml_model_path(const char* path) {
+    return path && path[0] != '\0' ? path : std::getenv("SDCPP_FLUX2_COREML_MODEL");
+}
+
 // Keep the native runner for model metadata and the normal GGML path. When a
 // sidecar is selected, its weights are excluded from model-manager registration.
 struct FluxCoreMLRunner : public Flux::FluxRunner {
     bool coreml_requested = false;
-    // SD_COREML_LOAD_ON_DEMAND=1: open the CoreML model when denoising starts and close it when the generation
+    // Open the CoreML model when denoising starts and close it when the generation
     // ends, so it is never resident together with the text encoder. iOS counts Neural Engine weights against
     // the app's memory limit, which the 8-bit FLUX.2-klein chunks (about 4 GB) and Qwen3 (2.4 GB) exceed together.
     bool load_on_demand = false;
@@ -100,20 +104,19 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
                      SDVersion version                            = VERSION_FLUX,
                      std::shared_ptr<RunnerWeightManager> manager = nullptr,
                      const char* model_args                       = nullptr,
-                     const char* coreml_model_path                = nullptr)
+                     const char* coreml_model_path                = nullptr,
+                     [[maybe_unused]] bool coreml_load_on_demand  = false)
         : Flux::FluxRunner(backend, tensors, prefix, version, manager, model_args) {
         // coreml_diffusion_path (--coreml-diffusion); SDCPP_FLUX2_COREML_MODEL is the older way to pass it.
-        const char* path = coreml_model_path && coreml_model_path[0] != '\0' ? coreml_model_path
-                                                                            : std::getenv("SDCPP_FLUX2_COREML_MODEL");
+        const char* path = flux_coreml_model_path(coreml_model_path);
         coreml_requested = path && path[0] != '\0';
         if (coreml_requested && version != VERSION_FLUX2_KLEIN) {
             LOG_ERROR("the Core ML FLUX denoiser (coreml_diffusion_path) only supports FLUX.2-klein");
         }
 #ifdef SD_USE_COREML
         else if (coreml_requested) {
-            coreml_path               = path;
-            const char* on_demand_env = std::getenv("SD_COREML_LOAD_ON_DEMAND");
-            load_on_demand            = on_demand_env && std::strcmp(on_demand_env, "1") == 0;
+            coreml_path    = path;
+            load_on_demand = coreml_load_on_demand;
             if (load_on_demand) {
                 if (std::filesystem::exists(coreml_path))
                     LOG_INFO("Core ML FLUX.2 denoiser loads on demand: %s", path);
