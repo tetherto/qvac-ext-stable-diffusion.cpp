@@ -89,23 +89,43 @@ namespace flux_coreml_detail {
         return false;
     }
 
+    bool fixed_shapes_match(MLFeatureDescription* producer, MLFeatureDescription* consumer) {
+        MLMultiArrayConstraint* output = producer.multiArrayConstraint;
+        MLMultiArrayConstraint* input  = consumer.multiArrayConstraint;
+        if (!output || !input)
+            return true;
+        if (output.shapeConstraint.type != MLMultiArrayShapeConstraintTypeEnumerated ||
+            input.shapeConstraint.type != MLMultiArrayShapeConstraintTypeEnumerated)
+            return true;
+        NSArray<NSArray<NSNumber*>*>* output_shapes = output.shapeConstraint.enumeratedShapes;
+        NSArray<NSArray<NSNumber*>*>* input_shapes  = input.shapeConstraint.enumeratedShapes;
+        return output_shapes.count != 1 || input_shapes.count != 1 ||
+               [output_shapes.firstObject isEqualToArray:input_shapes.firstObject];
+    }
+
     // Every chunk input must be an engine input or an earlier chunk's output, and the last chunk returns output.
     bool check_stages(const std::vector<MLModelDescription*>& stages, const std::string& label, std::string* error) {
-        NSMutableSet<NSString*>* available =
-            [NSMutableSet setWithArray:@[ @"latent", @"timesteps", @"context", @"pooled", @"guidance", @"reference_latent" ]];
+        NSMutableDictionary<NSString*, MLFeatureDescription*>* outputs = [NSMutableDictionary dictionary];
         for (size_t i = 0; i < stages.size(); ++i) {
             if (stages[i] == nil) {
                 *error = label + ": chunk " + std::to_string(i + 1) + " has no such function";
                 return false;
             }
-            for (NSString* name in stages[i].inputDescriptionsByName) {
-                if (![available containsObject:name]) {
+            NSDictionary<NSString*, MLFeatureDescription*>* inputs = stages[i].inputDescriptionsByName;
+            for (NSString* name in inputs) {
+                MLFeatureDescription* producer = outputs[name];
+                if (producer && !fixed_shapes_match(producer, inputs[name])) {
+                    *error = label + ": chunk " + std::to_string(i + 1) + " takes '" + name.UTF8String +
+                             "' with a different shape than the earlier chunk's output";
+                    return false;
+                }
+                if (!producer && !is_engine_input(name)) {
                     *error = label + ": chunk " + std::to_string(i + 1) + " takes '" + name.UTF8String +
                              "', which is neither an engine input nor an earlier chunk's output";
                     return false;
                 }
             }
-            [available addObjectsFromArray:stages[i].outputDescriptionsByName.allKeys];
+            [outputs addEntriesFromDictionary:stages[i].outputDescriptionsByName];
         }
         for (NSString* required in @[ @"latent", @"timesteps", @"context" ]) {
             bool taken = false;
@@ -126,11 +146,15 @@ namespace flux_coreml_detail {
         return true;
     }
 
-    NSArray<NSNumber*>* input_shape(const std::vector<MLModelDescription*>& stages, NSString* name) {
+    NSArray<NSNumber*>* input_shape(const std::vector<MLModelDescription*>& stages,
+                                    NSString* name,
+                                    bool external_only = false) {
         for (MLModelDescription* stage : stages) {
             MLFeatureDescription* input = stage.inputDescriptionsByName[name];
             if (input)
                 return input.multiArrayConstraint.shape;
+            if (external_only && stage.outputDescriptionsByName[name])
+                return nil;
         }
         return nil;
     }
@@ -149,12 +173,13 @@ namespace flux_coreml_detail {
     };
 
     static FluxInputShapes single_function_input_shapes(const std::vector<NSURL*>& urls) {
-        FluxInputShapes shapes;
         if (@available(macOS 15.0, *)) {
+            std::vector<MLModelDescription*> stages;
+            stages.reserve(urls.size());
             for (NSURL* url : urls) {
                 MLModelAsset* asset = [MLModelAsset modelAssetWithURL:url error:nil];
                 if (!asset)
-                    continue;
+                    return {};
                 __block MLModelDescription* description = nil;
                 dispatch_semaphore_t done               = dispatch_semaphore_create(0);
                 [asset modelDescriptionWithCompletionHandler:^(MLModelDescription* result, NSError*) {
@@ -162,15 +187,13 @@ namespace flux_coreml_detail {
                   dispatch_semaphore_signal(done);
                 }];
                 dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-                if (!shapes.latent)
-                    shapes.latent = description.inputDescriptionsByName[@"latent"].multiArrayConstraint.shape;
-                if (!shapes.reference)
-                    shapes.reference = description.inputDescriptionsByName[@"reference_latent"].multiArrayConstraint.shape;
-                if (shapes.latent && shapes.reference)
-                    break;
+                if (!description)
+                    return {};
+                stages.push_back(description);
             }
+            return {input_shape(stages, @"latent"), input_shape(stages, @"reference_latent", /*external_only=*/true)};
         }
-        return shapes;
+        return {};
     }
 
     static bool has_at_least_tokens(NSArray<NSNumber*>* shape, int tokens) {
@@ -221,7 +244,7 @@ namespace flux_coreml_detail {
         if (!check_stages(descriptions, "Core ML FLUX.2 model", error))
             return false;
         f.latent    = input_shape(descriptions, @"latent");
-        f.reference = input_shape(descriptions, @"reference_latent");
+        f.reference = input_shape(descriptions, @"reference_latent", /*external_only=*/true);
         f.stages    = stages;
         LOG_INFO("coreml flux: loaded %s (%s), compute units %s in %.2f s",
                  f.name.empty() ? "default function" : f.name.c_str(), size_name(f.latent).c_str(),
@@ -287,7 +310,7 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
             FluxFunction f;
             f.name      = name;
             f.latent    = flux_coreml_detail::input_shape(stages, @"latent");
-            f.reference = flux_coreml_detail::input_shape(stages, @"reference_latent");
+            f.reference = flux_coreml_detail::input_shape(stages, @"reference_latent", /*external_only=*/true);
             result->functions.push_back(f);
         }
         if (result->functions.empty()) {

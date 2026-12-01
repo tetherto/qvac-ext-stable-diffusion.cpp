@@ -102,10 +102,12 @@ def unet_chunks():
                        minimum_deployment_target=ct.target.iOS17) for p in (chunk1, chunk2)]
 
 
-def flux_body(latent, timesteps, context):
+def flux_body(latent, timesteps, context, reference_latent=None):
     c = mb.reduce_sum(x=mb.mul(x=context, y=weights(False)[None]), axes=[1, 2, 3], keep_dims=True)
-    return mb.add(x=mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=c), y=mb.mul(x=timesteps, y=np.float32(0.001)),
-                  name="output")
+    x = mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=c)
+    if reference_latent is not None:
+        x = mb.add(x=x, y=reference_latent)
+    return mb.add(x=x, y=mb.mul(x=timesteps, y=np.float32(0.001)), name="output")
 
 
 FLUX_SPECS = {"latent": (1, C, H, W), "timesteps": (1, 1, 1, 1), "context": (1, 1, T, D)}
@@ -120,20 +122,31 @@ def flux():
                       minimum_deployment_target=ct.target.iOS17)
 
 
+def flux_reference():
+    shapes = [*FLUX_SPECS.values(), FLUX_SPECS["latent"]]
+
+    @mb.program(input_specs=[mb.TensorSpec(s, types.fp32) for s in shapes], opset_version=ct.target.iOS17)
+    def prog(latent, timesteps, context, reference_latent):
+        return flux_body(latent, timesteps, context, reference_latent)
+
+    return ct.convert(prog, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
+                      minimum_deployment_target=ct.target.iOS17)
+
+
 def flux_chunks(h=H, w=W):
-    """flux() in two chunks, like the exported denoiser: chunk2 takes chunk1's fp16 output and an engine input."""
+    """A text-only sidecar with an intermediate named reference_latent."""
 
     @mb.program(input_specs=[mb.TensorSpec((1, C, h, w), types.fp32),
                              mb.TensorSpec(FLUX_SPECS["timesteps"], types.fp32)], opset_version=ct.target.iOS17)
     def chunk1(latent, timesteps):
         x = mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=mb.mul(x=timesteps, y=np.float32(0.001)))
-        return mb.cast(x=x, dtype="fp16", name="hidden")
+        return mb.cast(x=x, dtype="fp16", name="reference_latent")
 
     @mb.program(input_specs=[mb.TensorSpec((1, C, h, w), types.fp16),
                              mb.TensorSpec(FLUX_SPECS["context"], types.fp32)], opset_version=ct.target.iOS17)
-    def chunk2(hidden, context):
+    def chunk2(reference_latent, context):
         c = mb.reduce_sum(x=mb.mul(x=context, y=weights(False)[None]), axes=[1, 2, 3], keep_dims=True)
-        return mb.add(x=mb.cast(x=hidden, dtype="fp32"), y=c, name="output")
+        return mb.add(x=mb.cast(x=reference_latent, dtype="fp32"), y=c, name="output")
 
     return [ct.convert(p, convert_to="mlprogram", compute_precision=ct.precision.FLOAT32,
                        minimum_deployment_target=ct.target.iOS17) for p in (chunk1, chunk2)]
@@ -179,10 +192,13 @@ def main():
     for i, model in enumerate(unet_chunks()):
         fixtures[f"unet_chunks/unet_chunk{i + 1}.mlpackage"] = model
     fixtures["flux.mlpackage"] = flux()
-    for i, model in enumerate(flux_chunks()):
-        fixtures[f"flux_chunks/chunk{i + 1}.mlpackage"] = model
+    fixtures["flux_reference.mlpackage"] = flux_reference()
     sizes = {"flux_128x128": (H, W), "flux_256x128": (H, 2 * W)}
     multi = [flux_chunks(h, w) for h, w in sizes.values()]
+    for i, model in enumerate(multi[0]):
+        fixtures[f"flux_chunks/chunk{i + 1}.mlpackage"] = model
+    fixtures["flux_mismatched_chunks/chunk1.mlpackage"] = multi[0][0]
+    fixtures["flux_mismatched_chunks/chunk2.mlpackage"] = multi[1][1]
     for i in range(2):
         fixtures[f"flux_multi/chunk{i + 1}.mlpackage"] = {name: chunks[i] for name, chunks in zip(sizes, multi)}
     fixtures["tae_multi.mlpackage"] = {"tae_64x64": tae(8), "tae_128x64": tae(8, H, 2 * W)}
