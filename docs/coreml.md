@@ -238,6 +238,8 @@ sd-cli ... --coreml-diffusion klein4b_512 --coreml-te qwen3_te_512 --taesd taef2
 
 `--model` is a folder holding the checkpoint's `text_encoder/`. Each chunk is exported in its own process and peaks at 9-13 GB of memory.
 
+On an iPhone or iPad, selecting both the Core ML denoiser and text encoder loads them one at a time by default to reduce app memory use. Set `SD_COREML_LOAD_ON_DEMAND=1` to use this mode on macOS or `SD_COREML_LOAD_ON_DEMAND=0` to keep both loaded.
+
 `SDCPP_FLUX2_COREML_MODEL` still selects the denoiser when `--coreml-diffusion` is not given. Set `SD_COREML_COMPUTE_UNITS=all` for the older FP32 export described in [performance](./performance.md).
 
 ### Supported sizes
