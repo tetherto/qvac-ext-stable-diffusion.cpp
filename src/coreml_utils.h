@@ -1,13 +1,15 @@
 #ifndef __COREML_UTILS_H__
 #define __COREML_UTILS_H__
 
-// Helpers shared by the CoreML sidecars (coreml_unet.mm, coreml_tae.mm). Objective-C++ only.
+// Helpers shared by the CoreML sidecars (coreml_unet.mm, coreml_tae.mm, flux_coreml.mm). Objective-C++ only.
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
 
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -85,6 +87,58 @@ inline NSURL* compiled_model_url(const std::string& path, const char* tag) {
         LOG_ERROR("%s: failed to compile %s: %s", tag, path.c_str(), error.localizedDescription.UTF8String);
     }
     return out;
+}
+
+struct ModelFunction {
+    std::string name;
+    MLModelDescription* description;
+};
+
+// The functions of a multifunction model (one fixed shape per resolution, iOS 18 / macOS 15) with their
+// descriptions, read without loading the model. Empty for a single-function model or on older systems.
+inline std::vector<ModelFunction> list_functions(NSURL* url) {
+    std::vector<ModelFunction> functions;
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        MLModelAsset* asset = [MLModelAsset modelAssetWithURL:url error:nil];
+        if (asset == nil) {
+            return functions;
+        }
+        __block NSArray<NSString*>* names = nil;
+        dispatch_semaphore_t done         = dispatch_semaphore_create(0);
+        [asset functionNamesWithCompletionHandler:^(NSArray<NSString*>* result, NSError* err) {
+            (void)err;
+            names = result;
+            dispatch_semaphore_signal(done);
+        }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        for (NSString* name in names) {
+            __block MLModelDescription* description = nil;
+            [asset modelDescriptionOfFunctionNamed:name
+                                 completionHandler:^(MLModelDescription* result, NSError* err) {
+                                     (void)err;
+                                     description = result;
+                                     dispatch_semaphore_signal(done);
+                                 }];
+            dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            functions.push_back({name.UTF8String, description});
+        }
+    }
+    return functions;
+}
+
+// A configuration that selects `function` of a multifunction model (none when it is empty).
+inline MLModelConfiguration* model_config(MLComputeUnits units, const std::string& function, const char* tag) {
+    MLModelConfiguration* config = [[MLModelConfiguration alloc] init];
+    config.computeUnits          = units;
+    if (!function.empty()) {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            config.functionName = [NSString stringWithUTF8String:function.c_str()];
+        } else {
+            LOG_ERROR("%s: multifunction models need iOS 18 / macOS 15", tag);
+            return nil;
+        }
+    }
+    return config;
 }
 
 // Wraps contiguous float32 memory as a multiarray without copying.
@@ -182,6 +236,41 @@ inline bool copy_output(MLMultiArray* result, int64_t n, float* out, const char*
         LOG_ERROR("%s: unsupported output data type", tag);
     }
     return ok;
+}
+
+// The chunks in `dir`: files named <prefix>chunk<k>.mlmodelc or .mlpackage (any case), k = 1, 2, ...
+// An .mlmodelc is preferred over an .mlpackage of the same chunk. Empty if `dir` holds no chunks.
+inline std::vector<std::string> find_chunks(const std::string& dir, const char* tag) {
+    NSArray<NSString*>* entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(dir.c_str()) error:nil];
+    const std::regex pattern("^(.*)chunk([0-9]+)\\.(mlmodelc|mlpackage)$", std::regex::icase);
+    std::map<int, std::string> chunks;
+    std::string prefix;
+    for (NSString* entry in entries) {
+        std::smatch m;
+        std::string file = entry.UTF8String;
+        if (!std::regex_match(file, m, pattern)) {
+            continue;
+        }
+        if (!prefix.empty() && m[1].str() != prefix) {
+            LOG_ERROR("%s: %s holds chunks of more than one model (%schunk*, %schunk*)",
+                      tag, dir.c_str(), prefix.c_str(), m[1].str().c_str());
+            return {};
+        }
+        prefix          = m[1].str();
+        std::string& to = chunks[std::stoi(m[2].str())];
+        if (to.empty() || m[3].str() == "mlmodelc") {
+            to = dir + "/" + file;
+        }
+    }
+    std::vector<std::string> paths;
+    for (auto& [index, path] : chunks) {
+        if (index != (int)paths.size() + 1) {
+            LOG_ERROR("%s: %s has no chunk %zu", tag, dir.c_str(), paths.size() + 1);
+            return {};
+        }
+        paths.push_back(path);
+    }
+    return paths;
 }
 
 }  // namespace sd_coreml

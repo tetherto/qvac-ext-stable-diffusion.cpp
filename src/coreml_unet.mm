@@ -107,41 +107,6 @@ struct UNetFunction {
     }
 };
 
-// The chunks in `dir`: files named <prefix>chunk<k>.mlmodelc or .mlpackage (any case), k = 1, 2, ...
-// An .mlmodelc is preferred over an .mlpackage of the same chunk. Empty if `dir` holds no chunks.
-std::vector<std::string> find_chunks(const std::string& dir) {
-    NSArray<NSString*>* entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(dir.c_str()) error:nil];
-    const std::regex pattern("^(.*)chunk([0-9]+)\\.(mlmodelc|mlpackage)$", std::regex::icase);
-    std::map<int, std::string> chunks;
-    std::string prefix;
-    for (NSString* entry in entries) {
-        std::smatch m;
-        std::string file = entry.UTF8String;
-        if (!std::regex_match(file, m, pattern)) {
-            continue;
-        }
-        if (!prefix.empty() && m[1].str() != prefix) {
-            LOG_ERROR("coreml unet: %s holds chunks of more than one model (%schunk*, %schunk*)",
-                      dir.c_str(), prefix.c_str(), m[1].str().c_str());
-            return {};
-        }
-        prefix          = m[1].str();
-        std::string& to = chunks[std::stoi(m[2].str())];
-        if (to.empty() || m[3].str() == "mlmodelc") {
-            to = dir + "/" + file;
-        }
-    }
-    std::vector<std::string> paths;
-    for (auto& [index, path] : chunks) {
-        if (index != (int)paths.size() + 1) {
-            LOG_ERROR("coreml unet: %s has no chunk %zu", dir.c_str(), paths.size() + 1);
-            return {};
-        }
-        paths.push_back(path);
-    }
-    return paths;
-}
-
 class CoreMLUNetImpl : public CoreMLUNet {
 public:
     std::vector<NSURL*> urls;  // one model, or the chunks in order
@@ -160,15 +125,9 @@ public:
     }
 
     bool load_function(UNetFunction& f) {
-        MLModelConfiguration* config = [[MLModelConfiguration alloc] init];
-        config.computeUnits          = compute_units;
-        if (!f.name.empty()) {
-            if (@available(macOS 15.0, iOS 18.0, *)) {
-                config.functionName = [NSString stringWithUTF8String:f.name.c_str()];
-            } else {
-                LOG_ERROR("coreml unet: multifunction models need iOS 18 / macOS 15");
-                return false;
-            }
+        MLModelConfiguration* config = model_config(compute_units, f.name, "coreml unet");
+        if (config == nil) {
+            return false;
         }
         auto t0 = std::chrono::steady_clock::now();
         std::vector<MLModel*> stages;
@@ -433,15 +392,14 @@ bool CoreMLUNet::run(const float* x,
 
 std::unique_ptr<CoreMLUNet> CoreMLUNet::load(const std::string& path) {
     @autoreleasepool {
-        NSError* error = nil;
-        auto t0        = std::chrono::steady_clock::now();
+        auto t0 = std::chrono::steady_clock::now();
 
         std::vector<std::string> paths = {path};
         BOOL is_dir                    = NO;
         NSString* ns_path              = @(path.c_str());
         if ([[NSFileManager defaultManager] fileExistsAtPath:ns_path isDirectory:&is_dir] && is_dir &&
             ![ns_path.pathExtension isEqualToString:@"mlmodelc"] && ![ns_path.pathExtension isEqualToString:@"mlpackage"]) {
-            paths = find_chunks(path);
+            paths = find_chunks(path, "coreml unet");
             if (paths.empty()) {
                 LOG_ERROR("coreml unet: %s is a folder without UNet chunks (*chunk1.mlmodelc, *chunk2.mlmodelc, ...)", path.c_str());
                 return nullptr;
@@ -461,30 +419,11 @@ std::unique_ptr<CoreMLUNet> CoreMLUNet::load(const std::string& path) {
         // A multifunction model (one fixed shape per resolution) lists its functions and their
         // descriptions up front, so only the functions actually used get loaded and compiled.
         // Chunks of a multifunction model all have the same function names; the first chunk lists them.
-        if (@available(macOS 15.0, iOS 18.0, *)) {
-            MLModelAsset* asset = [MLModelAsset modelAssetWithURL:impl->urls[0] error:&error];
-            if (asset != nil) {
-                __block NSArray<NSString*>* names = nil;
-                dispatch_semaphore_t done         = dispatch_semaphore_create(0);
-                [asset functionNamesWithCompletionHandler:^(NSArray<NSString*>* result, NSError* err) {
-                    names = result;
-                    dispatch_semaphore_signal(done);
-                }];
-                dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-                for (NSString* name in names) {
-                    __block MLModelDescription* description = nil;
-                    [asset modelDescriptionOfFunctionNamed:name
-                                         completionHandler:^(MLModelDescription* result, NSError* err) {
-                                             description = result;
-                                             dispatch_semaphore_signal(done);
-                                         }];
-                    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-                    UNetFunction f;
-                    f.name = name.UTF8String;
-                    f.read_shapes(description);
-                    impl->functions.push_back(f);
-                }
-            }
+        for (const ModelFunction& listed : list_functions(impl->urls[0])) {
+            UNetFunction f;
+            f.name = listed.name;
+            f.read_shapes(listed.description);
+            impl->functions.push_back(f);
         }
 
         if (impl->functions.empty()) {

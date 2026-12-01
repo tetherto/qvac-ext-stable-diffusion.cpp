@@ -11,6 +11,9 @@ struct FluxCoreMLTensor {
     int64_t ne[4];
 };
 
+// A model, or a folder of chunk<k> models run in order. A multifunction model (iOS 18 / macOS 15) holds one
+// fixed-shape function per resolution; each prediction uses the function whose latent shape matches,
+// loading it on first use and releasing the one used before.
 struct FluxCoreMLModel;
 
 FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error);
