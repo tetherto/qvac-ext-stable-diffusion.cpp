@@ -143,7 +143,13 @@ namespace flux_coreml_detail {
     }
 
 #if TARGET_OS_OSX
-    static NSArray<NSNumber*>* single_function_reference_shape(const std::vector<NSURL*>& urls) {
+    struct FluxInputShapes {
+        NSArray<NSNumber*>* __strong latent    = nil;
+        NSArray<NSNumber*>* __strong reference = nil;
+    };
+
+    static FluxInputShapes single_function_input_shapes(const std::vector<NSURL*>& urls) {
+        FluxInputShapes shapes;
         if (@available(macOS 15.0, *)) {
             for (NSURL* url : urls) {
                 MLModelAsset* asset = [MLModelAsset modelAssetWithURL:url error:nil];
@@ -156,20 +162,29 @@ namespace flux_coreml_detail {
                   dispatch_semaphore_signal(done);
                 }];
                 dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-                NSArray<NSNumber*>* shape = description.inputDescriptionsByName[@"reference_latent"].multiArrayConstraint.shape;
-                if (shape)
-                    return shape;
+                if (!shapes.latent)
+                    shapes.latent = description.inputDescriptionsByName[@"latent"].multiArrayConstraint.shape;
+                if (!shapes.reference)
+                    shapes.reference = description.inputDescriptionsByName[@"reference_latent"].multiArrayConstraint.shape;
+                if (shapes.latent && shapes.reference)
+                    break;
             }
         }
-        return nil;
+        return shapes;
+    }
+
+    static bool has_at_least_tokens(NSArray<NSNumber*>* shape, int tokens) {
+        return shape.count == 4 && shape[2].doubleValue * shape[3].doubleValue >= tokens;
     }
 
     static MLComputeUnits function_compute_units(const FluxCoreMLModel& model, const FluxFunction& f) {
         if (!model.automatic_compute_units)
             return model.compute_units;
-        NSArray<NSNumber*>* shape = f.name.empty() ? single_function_reference_shape(model.urls) : f.reference;
-        // A 768x768 reference adds 48x48 latent tokens. These large attention graphs run faster on the GPU.
-        if (shape.count == 4 && shape[2].doubleValue * shape[3].doubleValue >= 48 * 48)
+        const FluxInputShapes shapes = f.name.empty() ? single_function_input_shapes(model.urls)
+                                                      : FluxInputShapes{f.latent, f.reference};
+        // At 1024x1024 the stock denoiser can fail on the Neural Engine. A 768x768 reference also
+        // adds enough latent tokens for the GPU to be a better default.
+        if (has_at_least_tokens(shapes.latent, 64 * 64) || has_at_least_tokens(shapes.reference, 48 * 48))
             return MLComputeUnitsCPUAndGPU;
         return model.compute_units;
     }
@@ -241,7 +256,7 @@ FluxCoreMLModel* flux_coreml_open(const char* path, std::string* error) {
             }
         }
         auto result = std::make_unique<FluxCoreMLModel>();
-        // A function can choose CPU and GPU for large reference models when there is no explicit override.
+        // A function can choose CPU and GPU for large models when there is no explicit override.
         // A float32 export (export_flux2_klein_coreml.py convert) needs SD_COREML_COMPUTE_UNITS=all.
         const char* override_units      = std::getenv("SD_COREML_COMPUTE_UNITS");
         result->automatic_compute_units = !override_units || !*override_units;
