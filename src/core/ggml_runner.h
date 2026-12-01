@@ -17,6 +17,7 @@
 #include "vae_fallback.hpp"
 #include "core/ggml_graph_cut.h"
 #include "core/graph_signature.h"
+#include "core/measurement_cache.h"
 #include "core/runner_cache.h"
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
@@ -162,13 +163,7 @@ private:
     size_t logged_segment_count_     = 0;
     ggml_status last_compute_status_ = GGML_STATUS_SUCCESS;
 
-    struct FullMeasurementCache {
-        sd::GraphSignature signature = 0;
-        ggml_backend_t backend       = nullptr;
-        sd::ComputeWorkspace::Measurement measurement;
-        size_t measured_graphs = 0;
-    };
-    FullMeasurementCache full_measurement_cache_;
+    sd::MeasurementCache full_measurement_cache_;
 
     sd::ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
     sd::ComputeWorkspace::Measurement measure_full_graph(ggml_cgraph* graph);
@@ -425,7 +420,7 @@ public:
 
     ggml_status last_compute_status() const { return last_compute_status_; }
 
-    size_t full_graph_measurement_count() const { return full_measurement_cache_.measured_graphs; }
+    size_t full_graph_measurement_count() const { return full_measurement_cache_.measured_graphs(); }
 
     void set_vae_auto_cpu_fallback(bool enabled, float memory_ratio = 0.9f,
                                    ggml_backend_t cpu_backend = nullptr);

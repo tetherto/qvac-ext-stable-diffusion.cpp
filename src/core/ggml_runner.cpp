@@ -1165,14 +1165,7 @@ ComputeWorkspace::Measurement GGMLRunner::measure_full_graph(ggml_cgraph* graph)
         return measure(graph);
     }
     const auto signature = sd::graph_signature(graph, [&](const ggml_tensor* tensor) { return params_tensor_set_.count(tensor) > 0; });
-    auto& cache          = full_measurement_cache_;
-    if (cache.backend != runtime_backend || cache.signature != signature || cache.measurement.buffers.empty()) {
-        cache.signature   = signature;
-        cache.backend     = runtime_backend;
-        cache.measurement = measure(graph);
-        ++cache.measured_graphs;
-    }
-    return cache.measurement;
+    return full_measurement_cache_.measure(signature, runtime_backend, [&]() { return measure(graph); });
 }
 
 std::vector<DeviceMemoryRequest> GGMLRunner::memory_requests(
