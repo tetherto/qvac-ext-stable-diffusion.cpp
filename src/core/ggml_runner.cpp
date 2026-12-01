@@ -545,6 +545,7 @@ GGMLRunnerContext GGMLRunner::get_context(ggml_cgraph* graph) {
     runner_ctx.linear_scale          = linear_scale;
     runner_ctx.attn_scale            = attn_scale;
     runner_ctx.conv2d_direct_enabled = conv2d_direct_enabled;
+    runner_ctx.pointwise_conv_as_linear = sd_backend_prefers_linear_pointwise_conv(runtime_backend);
     runner_ctx.conv3d_direct_enabled = conv3d_direct_enabled;
     runner_ctx.circular_x_enabled    = circular_x_enabled;
     runner_ctx.circular_y_enabled    = circular_y_enabled;
@@ -1159,6 +1160,21 @@ ComputeWorkspace::Measurement GGMLRunner::measure(ggml_cgraph* graph, const std:
     return workspace_.measure(graph, external_backend, assign_nodes);
 }
 
+ComputeWorkspace::Measurement GGMLRunner::measure_full_graph(ggml_cgraph* graph) {
+    if (is_multi_device()) {
+        return measure(graph);
+    }
+    const auto signature = sd::graph_signature(graph, [&](const ggml_tensor* tensor) { return params_tensor_set_.count(tensor) > 0; });
+    auto& cache          = full_measurement_cache_;
+    if (cache.backend != runtime_backend || cache.signature != signature || cache.measurement.buffers.empty()) {
+        cache.signature   = signature;
+        cache.backend     = runtime_backend;
+        cache.measurement = measure(graph);
+        ++cache.measured_graphs;
+    }
+    return cache.measurement;
+}
+
 std::vector<DeviceMemoryRequest> GGMLRunner::memory_requests(
     const std::vector<BackendBufferSize>& sizes,
     size_t pending_cache_bytes) const {
@@ -1291,7 +1307,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
     bool segmented = execution_plan != nullptr || (can_segment && !fits(memory_requests({{runtime_backend, 0}}, 0), params));
     ComputeWorkspace::Measurement full_measurement;
     if (!segmented) {
-        full_measurement = measure(graph);
+        full_measurement = measure_full_graph(graph);
         if (full_measurement.buffers.empty()) {
             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
             return std::nullopt;

@@ -7,6 +7,15 @@ add_executable(test-vae-routing test-vae-routing.cpp)
 target_link_libraries(test-vae-routing PRIVATE stable-diffusion)
 add_test(NAME test-vae-routing COMMAND test-vae-routing)
 
+add_executable(test-graph-signature test-graph-signature.cpp)
+target_link_libraries(test-graph-signature PRIVATE stable-diffusion)
+add_test(NAME test-graph-signature COMMAND test-graph-signature)
+
+add_executable(test-measurement-reuse test-measurement-reuse.cpp)
+target_include_directories(test-measurement-reuse PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test-measurement-reuse PRIVATE stable-diffusion)
+add_test(NAME test-measurement-reuse COMMAND test-measurement-reuse)
+
 add_executable(test-view-pinning test-view-pinning.cpp)
 target_link_libraries(test-view-pinning PRIVATE stable-diffusion)
 add_test(NAME test-view-pinning COMMAND test-view-pinning)
@@ -96,6 +105,14 @@ add_test(NAME test-h3-localops COMMAND test-h3-localops)
 add_executable(test-group-norm-row-norm test-group-norm-row-norm.cpp)
 target_link_libraries(test-group-norm-row-norm PRIVATE stable-diffusion)
 add_test(NAME test-group-norm-row-norm COMMAND test-group-norm-row-norm)
+
+add_executable(test-conv-subsample test-conv-subsample.cpp)
+target_link_libraries(test-conv-subsample PRIVATE stable-diffusion)
+add_test(NAME test-conv-subsample COMMAND test-conv-subsample)
+
+add_executable(test-spatial-transformer-tokens test-spatial-transformer-tokens.cpp)
+target_link_libraries(test-spatial-transformer-tokens PRIVATE stable-diffusion)
+add_test(NAME test-spatial-transformer-tokens COMMAND test-spatial-transformer-tokens)
 
 # CoreML sidecars. Needs fixtures from tests/coreml/make_fixtures.py (coremltools), so it is not an add_test:
 #   python tests/coreml/make_fixtures.py build/coreml-fixtures && build/bin/test-coreml build/coreml-fixtures
