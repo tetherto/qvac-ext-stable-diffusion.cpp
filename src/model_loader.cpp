@@ -1958,9 +1958,16 @@ bool ModelLoader::load_tensors(std::map<std::string, ggml_tensor*>& tensors,
     return true;
 }
 
+static bool is_one_dimensional(const TensorStorage& tensor_storage) {
+    return tensor_storage.nelements() == tensor_storage.ne[0];
+}
+
 bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage, ggml_type type) const {
     const std::string& name = tensor_storage.name;
     if (tensor_storage.is_int8_tensorwise) {
+        return false;
+    }
+    if (type != GGML_TYPE_COUNT && ggml_is_quantized(type) && is_one_dimensional(tensor_storage)) {
         return false;
     }
     if (type != GGML_TYPE_COUNT) {

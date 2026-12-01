@@ -97,6 +97,10 @@ add_executable(test-group-norm-row-norm test-group-norm-row-norm.cpp)
 target_link_libraries(test-group-norm-row-norm PRIVATE stable-diffusion)
 add_test(NAME test-group-norm-row-norm COMMAND test-group-norm-row-norm)
 
+add_executable(test-convert-norm-types test-convert-norm-types.cpp)
+target_link_libraries(test-convert-norm-types PRIVATE stable-diffusion)
+add_test(NAME test-convert-norm-types COMMAND test-convert-norm-types)
+
 # CoreML sidecars. Needs fixtures from tests/coreml/make_fixtures.py (coremltools), so it is not an add_test:
 #   python tests/coreml/make_fixtures.py build/coreml-fixtures && build/bin/test-coreml build/coreml-fixtures
 if(SD_COREML AND NOT SD_BUILD_SHARED_LIBS)
