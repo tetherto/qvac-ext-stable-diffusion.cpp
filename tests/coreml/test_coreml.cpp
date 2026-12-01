@@ -384,19 +384,20 @@ void test_flux(const std::string& dir) {
         }
     }
     // Runs one latent of width w through the model and returns the max abs error, or INFINITY if it fails.
-    auto run = [&](FluxCoreMLModel* model, const char* name, int64_t w) {
+    auto run = [&](FluxCoreMLModel* model, const char* name, int64_t w, bool use_reference = false) {
         auto latent = ramp(C * H * w, 1.0f, -0.5f);
         // ggml order (ne): latent [W, H, C, 1], timesteps [1, 1, 1, 1], context [D, T, 1, 1].
         const FluxCoreMLTensor x{latent.data(), {w, H, C, 1}};
         std::vector<float> out(latent.size(), NAN);
         std::string error;
-        if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error)) {
+        if (!flux_coreml_predict(model, x, ts, ctx, nullptr, nullptr, out.data(), &error, use_reference ? &x : nullptr)) {
             fprintf(stderr, "  %s: %s\n", name, error.c_str());
             return INFINITY;
         }
-        float err = 0.0f;
+        const float scale = use_reference ? 1.5f : 0.5f;
+        float err         = 0.0f;
         for (size_t i = 0; i < out.size(); i++) {
-            const float e = std::fabs(out[i] - (0.5f * latent[i] + bias));
+            const float e = std::fabs(out[i] - (scale * latent[i] + bias));
             err           = std::isnan(e) ? INFINITY : std::max(err, e);
         }
         printf("  %s, latent %lldx%lld: max abs error %.2e\n", name, (long long)w, (long long)H, err);
@@ -421,8 +422,17 @@ void test_flux(const std::string& dir) {
         CHECK(std::isinf(run(model, name, 3 * W)));
         flux_coreml_close(model);
     }
-    // A folder that holds no chunks.
     std::string error;
+    FluxCoreMLModel* reference_model = flux_coreml_open((dir + "/flux_reference.mlpackage").c_str(), &error);
+    CHECK(reference_model != nullptr);
+    if (reference_model) {
+        CHECK(run(reference_model, "flux_reference", W, true) < 2e-3f);
+        CHECK(std::isinf(run(reference_model, "flux_reference without reference", W)));
+        flux_coreml_close(reference_model);
+    }
+    CHECK(flux_coreml_open((dir + "/flux_mismatched_chunks").c_str(), &error) == nullptr);
+    CHECK(error.find("with a different shape than the earlier chunk's output") != std::string::npos);
+    // A folder that holds no chunks.
     CHECK(flux_coreml_open((dir + "/unet_chunks").c_str(), &error) == nullptr);
 }
 

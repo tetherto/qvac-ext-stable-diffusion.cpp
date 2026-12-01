@@ -25,6 +25,7 @@ bool flux_coreml_predict(FluxCoreMLModel* model,
                          const FluxCoreMLTensor* pooled,
                          const FluxCoreMLTensor* guidance,
                          float* output,
-                         std::string* error);
+                         std::string* error,
+                         const FluxCoreMLTensor* reference = nullptr);
 
 #endif

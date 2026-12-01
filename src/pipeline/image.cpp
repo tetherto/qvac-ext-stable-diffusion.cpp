@@ -8,6 +8,7 @@
 
 #include "core/rng.hpp"
 #include "diffusion_engine.h"
+#include "model/diffusion/flux_coreml_runner.h"
 #include "model/vae/vae.hpp"
 #include "request.h"
 #include "runtime/denoiser.hpp"
@@ -15,6 +16,31 @@
 #include "upscaler.h"
 
 namespace sd::pipeline {
+
+    static bool validate_coreml_flux_reference(const StableDiffusionGGML& sd,
+                                               const GenerationRequest& request,
+                                               const RefImageParams& ref_params,
+                                               int reference_count) {
+        if (!ref_params.pass_to_dit || reference_count <= 0)
+            return true;
+        const auto runner = std::dynamic_pointer_cast<FluxCoreMLRunner>(sd.diffusion_model);
+        if (!runner || !runner->is_coreml_requested())
+            return true;
+        if (reference_count != 1 || ref_params.ref_index_mode == Rope::RefIndexMode::DECREASE) {
+            LOG_ERROR("Core ML FLUX.2 requires one reference image with fixed or increasing reference positions");
+            return false;
+        }
+        if (request.use_img_uncond) {
+            LOG_ERROR("Core ML FLUX.2 reference editing requires image CFG scale 1");
+            return false;
+        }
+        if (request.hires.enabled &&
+            (request.hires.target_width != request.width || request.hires.target_height != request.height)) {
+            LOG_ERROR("Core ML FLUX.2 reference editing does not support changing resolution in the hires pass");
+            return false;
+        }
+        return true;
+    }
 
     struct CircularAxesState {
         bool circular_x = false;
@@ -870,6 +896,9 @@ namespace sd::pipeline {
             return false;
         sd_img_gen_params = &processed_params;
         request.pm_params = processed_params.pm_params;
+        const RefImageParams ref_image_params = sd->resolve_ref_image_params(sd_img_gen_params->ref_image_args);
+        if (!validate_coreml_flux_reference(*sd, request, ref_image_params, sd_img_gen_params->ref_images_count))
+            return false;
         LOG_INFO("generate_image %dx%d", request.width, request.height);
 
         sd->rng->manual_seed(request.seed);
@@ -878,8 +907,6 @@ namespace sd::pipeline {
         if (!sd->apply_loras(sd_img_gen_params->loras, sd_img_gen_params->lora_count))
             return false;
         sd->apply_circular_axes(sd_img_gen_params->circular_x, sd_img_gen_params->circular_y);
-
-        const RefImageParams ref_image_params = sd->resolve_ref_image_params(sd_img_gen_params->ref_image_args);
 
         ImageVaeAxesGuard axes_guard(sd, sd_img_gen_params, request);
 

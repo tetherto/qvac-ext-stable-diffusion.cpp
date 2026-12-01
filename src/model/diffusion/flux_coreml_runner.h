@@ -192,7 +192,6 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
             if ((!coreml && !(load_on_demand && measure_mode_enabled())) || weight_adapter || !params.x || params.x->empty() ||
                 !params.timesteps || !params.context ||
                 (params.c_concat && !params.c_concat->empty()) ||
-                (params.ref_latents && !params.ref_latents->empty()) ||
                 (extra && extra->skip_layers && !extra->skip_layers->empty()) ||
                 (extra && extra->pulid_id && !extra->pulid_id->empty())) {
                 LOG_ERROR("Core ML FLUX.2 denoiser received unsupported inputs");
@@ -207,13 +206,23 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
                 return true;
             };
             const auto* guidance_tensor = extra ? extra->guidance : nullptr;
-            FluxCoreMLTensor latent{}, timesteps{}, context{}, pooled{}, guidance{};
+            const sd::Tensor<float>* reference_tensor = nullptr;
+            if (params.ref_image_params.pass_to_dit && params.ref_latents && !params.ref_latents->empty()) {
+                if (params.ref_latents->size() != 1 ||
+                    params.ref_image_params.ref_index_mode == Rope::RefIndexMode::DECREASE) {
+                    LOG_ERROR("Core ML FLUX.2 requires one reference image with fixed or increasing reference positions");
+                    return {};
+                }
+                reference_tensor = &params.ref_latents->front();
+            }
+            FluxCoreMLTensor latent{}, timesteps{}, context{}, pooled{}, guidance{}, reference{};
             const bool has_pooled   = params.y && !params.y->empty();
             const bool has_guidance = guidance_tensor && !guidance_tensor->empty();
             if (!read_input(params.x, latent) || !read_input(params.timesteps, timesteps) ||
                 !read_input(params.context, context) ||
                 (has_pooled && !read_input(params.y, pooled)) ||
-                (has_guidance && !read_input(guidance_tensor, guidance))) {
+                (has_guidance && !read_input(guidance_tensor, guidance)) ||
+                (reference_tensor && !read_input(reference_tensor, reference))) {
                 LOG_ERROR("Core ML FLUX.2 denoiser requires float32 inputs of rank <= 4");
                 return {};
             }
@@ -224,7 +233,8 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
             if (!flux_coreml_predict(coreml, latent, timesteps, context,
                                      has_pooled ? &pooled : nullptr,
                                      has_guidance ? &guidance : nullptr,
-                                     output.data(), &error)) {
+                                     output.data(), &error,
+                                     reference_tensor ? &reference : nullptr)) {
                 LOG_ERROR("Core ML FLUX.2 prediction failed: %s", error.c_str());
                 return {};
             }
