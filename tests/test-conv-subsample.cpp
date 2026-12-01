@@ -8,6 +8,8 @@
 
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
+#include "core/ggml_runner.h"
+#include "model/adapter/lora.hpp"
 
 namespace conv_subsample_test {
     constexpr size_t CONTEXT_BYTES = 8 * 1024 * 1024;
@@ -21,6 +23,7 @@ namespace conv_subsample_test {
     constexpr int UNIT_STRIDE      = 1;
     constexpr int STRIDE_0_PARAM   = 0;
     constexpr int STRIDE_1_PARAM   = 1;
+    constexpr const char* ADAPTER_PREFIX = "untouched.";
 
     struct Geometry {
         int64_t width;
@@ -157,6 +160,33 @@ namespace conv_subsample_test {
         return build_conv(ctx, in, geometry, rejects_strided_conv);
     }
 
+    WeightAdapter::ForwardParams adapter_conv_params(const Geometry& geometry, bool pointwise_as_linear, const ggml_ext_op_support_t& supports) {
+        WeightAdapter::ForwardParams params;
+        params.op_type                    = WeightAdapter::ForwardParams::op_type_t::OP_CONV2D;
+        params.conv2d.s0                  = geometry.s0;
+        params.conv2d.s1                  = geometry.s1;
+        params.conv2d.p0                  = geometry.padding;
+        params.conv2d.p1                  = geometry.padding;
+        params.conv2d.direct              = true;
+        params.conv2d.pointwise_as_linear = pointwise_as_linear;
+        params.conv2d.supports            = supports;
+        return params;
+    }
+
+    ggml_tensor* build_through_adapter(ggml_context* ctx, const Inputs& in, const Geometry& geometry, bool pointwise_as_linear, const ggml_ext_op_support_t& supports) {
+        MultiLoraAdapter adapter_without_updates({});
+        return adapter_without_updates.forward_with_lora(ctx, nullptr, in.x, in.w, in.b, ADAPTER_PREFIX,
+                                                         adapter_conv_params(geometry, pointwise_as_linear, supports));
+    }
+
+    ggml_tensor* build_adapter_without_strided_conv(ggml_context* ctx, const Inputs& in, const Geometry& geometry) {
+        return build_through_adapter(ctx, in, geometry, false, rejects_strided_conv);
+    }
+
+    ggml_tensor* build_adapter_as_linear(ggml_context* ctx, const Inputs& in, const Geometry& geometry) {
+        return build_through_adapter(ctx, in, geometry, true, accepts_every_op);
+    }
+
     std::vector<float> compute_conv(ggml_backend_t backend, const Geometry& geometry, ConvBuilder build) {
         Storage storage;
         Inputs in          = make_inputs(storage.ctx, geometry);
@@ -255,6 +285,38 @@ namespace conv_subsample_test {
                       "An input smaller than the kernel must give the strided result");
     }
 
+    bool adapter_graph_has_op(const Geometry& geometry, bool pointwise_as_linear, const ggml_ext_op_support_t& supports, ggml_op op) {
+        Storage storage;
+        Inputs in = make_inputs(storage.ctx, geometry);
+        return graph_has_op(build_graph(storage.ctx, build_through_adapter(storage.ctx, in, geometry, pointwise_as_linear, supports)), op);
+    }
+
+    void test_adapter_routes_strided_convolutions(ggml_backend_t backend) {
+        const Geometry& strided = STRIDED[0];
+        require(adapter_graph_has_op(strided, false, rejects_strided_conv, GGML_OP_POOL_2D),
+                "An adapter without an update must subsample a strided convolution the backend lacks");
+        require(!adapter_graph_has_op(strided, false, accepts_every_op, GGML_OP_POOL_2D),
+                "An adapter must keep a strided convolution the backend runs");
+        require(!adapter_graph_has_op(strided, false, nullptr, GGML_OP_POOL_2D),
+                "An adapter without a support check must keep the strided convolution");
+        require_close(compute_conv(backend, strided, build_reference),
+                      compute_conv(backend, strided, build_adapter_without_strided_conv),
+                      "The adapter's subsampled convolution must match the strided one");
+    }
+
+    void test_adapter_routes_pointwise_convolutions(ggml_backend_t backend) {
+        const Geometry& pointwise = POINTWISE[0];
+        require(adapter_graph_has_op(pointwise, true, accepts_every_op, GGML_OP_MUL_MAT),
+                "An adapter without an update must run a pointwise convolution as a matrix product when asked");
+        require(!adapter_graph_has_op(pointwise, true, rejects_mul_mat, GGML_OP_MUL_MAT),
+                "An adapter must keep the pointwise convolution on a backend without MUL_MAT");
+        require(!adapter_graph_has_op(pointwise, false, accepts_every_op, GGML_OP_MUL_MAT),
+                "An adapter must keep the pointwise convolution when the linear form is not asked for");
+        require_close(compute_conv(backend, pointwise, build_reference),
+                      compute_conv(backend, pointwise, build_adapter_as_linear),
+                      "The adapter's linear form must match the pointwise convolution");
+    }
+
     int run() {
         ggml_backend_load_all();
         SDBackendHandle backend(sd_backend_cpu_init());
@@ -267,6 +329,8 @@ namespace conv_subsample_test {
             test_linear_form_needs_every_op();
             test_token_layout_round_trips(backend.get());
             test_pointwise_detection(backend.get());
+            test_adapter_routes_strided_convolutions(backend.get());
+            test_adapter_routes_pointwise_convolutions(backend.get());
         } catch (const std::exception& error) {
             std::cerr << "FAIL " << error.what() << "\n";
             return 1;

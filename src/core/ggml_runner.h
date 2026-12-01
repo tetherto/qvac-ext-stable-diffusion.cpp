@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/compute_workspace.h"
+#include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "vae_fallback.hpp"
 #include "core/ggml_graph_cut.h"
@@ -48,6 +49,8 @@ struct WeightAdapter {
             bool circular_x = false;
             bool circular_y = false;
             float scale     = 1.f;
+            bool pointwise_as_linear = false;
+            ggml_ext_op_support_t supports;
         } conv2d;
     };
     virtual ggml_tensor* patch_weight(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* weight, const std::string& weight_name) = 0;

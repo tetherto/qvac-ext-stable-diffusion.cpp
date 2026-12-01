@@ -662,29 +662,26 @@ public:
             forward_params.conv2d.circular_x = ctx->circular_x_enabled;
             forward_params.conv2d.circular_y = ctx->circular_y_enabled;
             forward_params.conv2d.scale      = scale;
+            forward_params.conv2d.pointwise_as_linear = ctx->pointwise_conv_as_linear;
+            forward_params.conv2d.supports            = ggml_ext_backend_op_support(ctx->backend);
             return ctx->weight_adapter->forward_with_lora(ctx->ggml_ctx, ctx->backend, x, w, b, prefix, forward_params);
         }
-        if (runs_as_linear(ctx)) {
-            ggml_tensor* linear = ggml_ext_conv_2d_pointwise_as_linear(ctx->ggml_ctx, x, w, b);
-            if (ggml_ext_ops_supported(linear, x, ggml_ext_backend_op_support(ctx->backend))) {
-                return linear;
-            }
-        }
-        return ggml_ext_conv_2d(ctx->ggml_ctx,
-                                x,
-                                w,
-                                b,
-                                stride.second,
-                                stride.first,
-                                padding.second,
-                                padding.first,
-                                dilation.second,
-                                dilation.first,
-                                ctx->conv2d_direct_enabled,
-                                ctx->circular_x_enabled,
-                                ctx->circular_y_enabled,
-                                scale,
-                                ggml_ext_backend_op_support(ctx->backend));
+        return ggml_ext_conv_2d_routed(ctx->ggml_ctx,
+                                       x,
+                                       w,
+                                       b,
+                                       stride.second,
+                                       stride.first,
+                                       padding.second,
+                                       padding.first,
+                                       dilation.second,
+                                       dilation.first,
+                                       ctx->conv2d_direct_enabled,
+                                       ctx->circular_x_enabled,
+                                       ctx->circular_y_enabled,
+                                       scale,
+                                       ctx->pointwise_conv_as_linear,
+                                       ggml_ext_backend_op_support(ctx->backend));
     }
 
     bool runs_as_linear(GGMLRunnerContext* ctx) {
