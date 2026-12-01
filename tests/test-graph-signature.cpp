@@ -1,3 +1,4 @@
+#include <ggml-backend.h>
 #include <ggml.h>
 #include <iostream>
 #include <stdexcept>
@@ -66,6 +67,34 @@ namespace {
         expect(sign(first) != sign(swapped), "different sources must change the signature");
     }
 
+    struct Preallocation {
+        ggml_backend_buffer_t buffer;
+
+        explicit Preallocation(ggml_tensor* tensor) {
+            buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(tensor));
+            expect(buffer != nullptr, "the buffer must be allocated");
+            expect(ggml_backend_tensor_alloc(buffer, tensor, ggml_backend_buffer_get_base(buffer)) == GGML_STATUS_SUCCESS,
+                   "the tensor must take the buffer");
+        }
+        ~Preallocation() { ggml_backend_buffer_free(buffer); }
+    };
+
+    void test_preallocation_changes_the_signature() {
+        Block block(WIDTH, SCALE, false);
+        const auto before = sign(block);
+        Preallocation preallocation(block.input);
+        expect(before != sign(block), "a preallocated tensor must change the signature");
+    }
+
+    void test_external_allocation_keeps_the_signature() {
+        Block block(WIDTH, SCALE, false);
+        const auto weight_is_external = [&](const ggml_tensor* tensor) { return tensor == block.weight; };
+        const auto before             = sd::graph_signature(block.graph, weight_is_external);
+        Preallocation preallocation(block.weight);
+        expect(before == sd::graph_signature(block.graph, weight_is_external),
+               "the allocation of an external tensor must not change the signature");
+    }
+
     void test_external_tensors_change_the_signature() {
         Block block(WIDTH, SCALE, false);
         const auto weight_is_external = [&](const ggml_tensor* tensor) { return tensor == block.weight; };
@@ -81,6 +110,8 @@ int main() {
         test_op_params_change_the_signature();
         test_wiring_changes_the_signature();
         test_external_tensors_change_the_signature();
+        test_preallocation_changes_the_signature();
+        test_external_allocation_keeps_the_signature();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << std::endl;
         return 1;

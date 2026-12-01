@@ -1166,7 +1166,10 @@ ComputeWorkspace::Measurement GGMLRunner::measure_full_graph(ggml_cgraph* graph)
     const auto signature = sd::graph_signature(graph, [&](const ggml_tensor* tensor) { return params_tensor_set_.count(tensor) > 0; });
     auto& cache          = full_measurement_cache_;
     if (cache.backend != runtime_backend || cache.signature != signature || cache.measurement.buffers.empty()) {
-        cache = {signature, runtime_backend, measure(graph)};
+        cache.signature   = signature;
+        cache.backend     = runtime_backend;
+        cache.measurement = measure(graph);
+        ++cache.measured_graphs;
     }
     return cache.measurement;
 }

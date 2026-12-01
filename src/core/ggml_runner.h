@@ -165,6 +165,7 @@ private:
         sd::GraphSignature signature = 0;
         ggml_backend_t backend       = nullptr;
         sd::ComputeWorkspace::Measurement measurement;
+        size_t measured_graphs = 0;
     };
     FullMeasurementCache full_measurement_cache_;
 
@@ -422,6 +423,8 @@ public:
                                              const std::function<GraphCutPlan(ggml_cgraph*)>& plan_builder = {});
 
     ggml_status last_compute_status() const { return last_compute_status_; }
+
+    size_t full_graph_measurement_count() const { return full_measurement_cache_.measured_graphs; }
 
     void set_vae_auto_cpu_fallback(bool enabled, float memory_ratio = 0.9f,
                                    ggml_backend_t cpu_backend = nullptr);
