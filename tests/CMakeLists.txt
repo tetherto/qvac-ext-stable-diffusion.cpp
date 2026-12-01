@@ -7,6 +7,15 @@ add_executable(test-vae-routing test-vae-routing.cpp)
 target_link_libraries(test-vae-routing PRIVATE stable-diffusion)
 add_test(NAME test-vae-routing COMMAND test-vae-routing)
 
+add_executable(test-graph-signature test-graph-signature.cpp)
+target_link_libraries(test-graph-signature PRIVATE stable-diffusion)
+add_test(NAME test-graph-signature COMMAND test-graph-signature)
+
+add_executable(test-measurement-reuse test-measurement-reuse.cpp)
+target_include_directories(test-measurement-reuse PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test-measurement-reuse PRIVATE stable-diffusion)
+add_test(NAME test-measurement-reuse COMMAND test-measurement-reuse)
+
 add_executable(test-view-pinning test-view-pinning.cpp)
 target_link_libraries(test-view-pinning PRIVATE stable-diffusion)
 add_test(NAME test-view-pinning COMMAND test-view-pinning)
