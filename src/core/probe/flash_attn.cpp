@@ -3,7 +3,10 @@
 #include <array>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
+#include <set>
 #include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -12,27 +15,44 @@
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 
-static bool is_vulkan_nvidia_rtx(ggml_backend_t backend) {
+static bool description_has_tokens(const char* description, std::initializer_list<const char*> required_tokens) {
+    std::istringstream stream(description);
+    std::set<std::string> tokens;
+    std::string token;
+    while (stream >> token) {
+        tokens.insert(token);
+    }
+    for (const char* required : required_tokens) {
+        if (tokens.count(required) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char* sd_flash_attention_device_rule(const char* registry_name, const char* description) {
+    if (registry_name == nullptr || description == nullptr) {
+        return nullptr;
+    }
+    if (std::strcmp(registry_name, "Vulkan") == 0 && description_has_tokens(description, {"NVIDIA", "RTX"})) {
+        return "Vulkan NVIDIA RTX";
+    }
+    if (std::strcmp(registry_name, "OpenCL") == 0 && std::strstr(description, "Adreno") != nullptr) {
+        return "OpenCL Adreno";
+    }
+    return nullptr;
+}
+
+static const char* backend_device_rule(ggml_backend_t backend) {
     auto device = ggml_backend_get_device(backend);
     if (device == nullptr) {
-        return false;
+        return nullptr;
     }
     auto reg = ggml_backend_dev_backend_reg(device);
-    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
-        return false;
+    if (reg == nullptr) {
+        return nullptr;
     }
-    const char* description = ggml_backend_dev_description(device);
-    if (description == nullptr) {
-        return false;
-    }
-    std::istringstream stream(description);
-    std::string token;
-    bool nvidia = false, rtx = false;
-    while (stream >> token) {
-        nvidia = nvidia || token == "NVIDIA";
-        rtx    = rtx || token == "RTX";
-    }
-    return nvidia && rtx;
+    return sd_flash_attention_device_rule(ggml_backend_reg_name(reg), ggml_backend_dev_description(device));
 }
 
 static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t backend, int length, int head_size, bool flash) {
@@ -74,8 +94,8 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
             LOG_INFO("flash attention auto: %s -> on (HIP MMA)", name);
             return true;
         }
-        if (is_vulkan_nvidia_rtx(backend)) {
-            LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
+        if (const char* device_rule = backend_device_rule(backend)) {
+            LOG_INFO("flash attention auto: %s -> on (%s)", name, device_rule);
             return true;
         }
         std::vector<BackendProbeCase> cases;

@@ -322,8 +322,11 @@ ignoring their settings.
   support for the FA probe graph. Vulkan devices whose description identifies
   NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
   also skip timing. This is a device-name heuristic and needs no CUDA runtime.
+  OpenCL devices whose description contains `Adreno` skip timing as well: the
+  probe shapes are too small for Adreno, where flash attention is 2.6x faster on
+  a 4096-token CFG UNet step and avoids a 3.2 GB attention buffer at 768x768.
   Unsupported graphs are disabled; other configurations, including older or
-  unknown HIP architectures and other Vulkan devices, are benchmarked.
+  unknown HIP architectures and other Vulkan and OpenCL devices, are benchmarked.
 
 The probe compares ordinary and flash attention through the same attention
 builder used by models, including layout conversion and F16 conversion. It uses
