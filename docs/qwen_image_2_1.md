@@ -56,6 +56,26 @@ The VAE produces RGBA output. Describe an RGBA image on a transparent background
 to request transparent content. Alpha values are preserved without thresholding;
 model-generated RGB beneath transparent pixels need not be neutral.
 
+## Core ML decoder on macOS
+
+Build the library with `SD_COREML=ON`. Export the official Diffusers VAE
+from its local `vae/` directory with PyTorch 2.7, diffusers 0.43, coremltools 9
+and NumPy 1.26.4. The exporter uses FP32 to preserve RGB and alpha.
+
+```sh
+python script/coreml/convert_qwen_image_21_decoder.py \
+  --vae /path/to/Qwen-Image-2.1/vae --size 512x512 \
+  --out qwen-image-21-vae-512.mlpackage
+xcrun coremlcompiler compile qwen-image-21-vae-512.mlpackage .
+```
+
+Pass `--model-args qwen_image_2_1_coreml_decoder=qwen-image-21-vae-512.mlmodelc`
+alongside the usual model and VAE paths. The same key is accepted by the C API
+in `sd_ctx_params_t.model_args`. Core ML uses CPU and GPU to decode untiled
+images of the exported size. Other sizes and tiled or circular decoding use
+the GGML VAE. Reference encoding and the denoiser also use the existing GGML
+runners.
+
 ## Validation and limits
 
 Validated with the model files above on RTX 5090 device 0 using CUDA 13.3.
