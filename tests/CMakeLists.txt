@@ -118,10 +118,9 @@ add_executable(test-convert-norm-types test-convert-norm-types.cpp)
 target_link_libraries(test-convert-norm-types PRIVATE stable-diffusion)
 add_test(NAME test-convert-norm-types COMMAND test-convert-norm-types)
 
-add_executable(test-flash-attention-device-rule test-flash-attention-device-rule.cpp)
-target_include_directories(test-flash-attention-device-rule PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test-flash-attention-device-rule PRIVATE stable-diffusion)
-add_test(NAME test-flash-attention-device-rule COMMAND test-flash-attention-device-rule)
+add_executable(test-flash-attention-auto test-flash-attention-auto.cpp)
+target_include_directories(test-flash-attention-auto PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME test-flash-attention-auto COMMAND test-flash-attention-auto)
 
 # CoreML sidecars. Needs fixtures from tests/coreml/make_fixtures.py (coremltools), so it is not an add_test:
 #   python tests/coreml/make_fixtures.py build/coreml-fixtures && build/bin/test-coreml build/coreml-fixtures

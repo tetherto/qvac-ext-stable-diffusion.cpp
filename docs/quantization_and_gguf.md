@@ -10,6 +10,7 @@ You can specify the model weight type using the `--type` parameter. The weights 
 
 With a quantized type, one-dimensional tensors such as GroupNorm and LayerNorm
 scales keep their stored type: at 4 bits they turn SD-Turbo images into noise.
+A `--tensor-type-rules` pattern that matches a one-dimensional tensor still applies.
 GGUF files made by older converters may still contain quantized norm scales.
 
 

@@ -1,58 +1,29 @@
 #include "core/probe/flash_attn.h"
 
 #include <array>
-#include <cstring>
 #include <exception>
-#include <initializer_list>
-#include <set>
-#include <sstream>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "core/probe/backend_probe.h"
+#include "core/probe/flash_attn_policy.h"
 #include "core/util.h"
 
-static bool description_has_tokens(const char* description, std::initializer_list<const char*> required_tokens) {
-    std::istringstream stream(description);
-    std::set<std::string> tokens;
-    std::string token;
-    while (stream >> token) {
-        tokens.insert(token);
+static FlashAttentionBackendTraits backend_traits(ggml_backend_t backend, bool probe_graph_supported) {
+    FlashAttentionBackendTraits traits;
+    traits.probe_graph_supported = probe_graph_supported;
+    traits.cpu                   = sd_backend_is_cpu(backend);
+    traits.cuda_mma              = sd_backend_supports_cuda_mma(backend);
+    traits.hip_mma               = sd_backend_supports_hip_mma(backend);
+    auto device                  = ggml_backend_get_device(backend);
+    auto reg                     = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
+    if (reg != nullptr) {
+        traits.registry_name = ggml_backend_reg_name(reg);
+        traits.description   = ggml_backend_dev_description(device);
     }
-    for (const char* required : required_tokens) {
-        if (tokens.count(required) == 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-const char* sd_flash_attention_device_rule(const char* registry_name, const char* description) {
-    if (registry_name == nullptr || description == nullptr) {
-        return nullptr;
-    }
-    if (std::strcmp(registry_name, "Vulkan") == 0 && description_has_tokens(description, {"NVIDIA", "RTX"})) {
-        return "Vulkan NVIDIA RTX";
-    }
-    if (std::strcmp(registry_name, "OpenCL") == 0 && std::strstr(description, "Adreno") != nullptr) {
-        return "OpenCL Adreno";
-    }
-    return nullptr;
-}
-
-static const char* backend_device_rule(ggml_backend_t backend) {
-    auto device = ggml_backend_get_device(backend);
-    if (device == nullptr) {
-        return nullptr;
-    }
-    auto reg = ggml_backend_dev_backend_reg(device);
-    if (reg == nullptr) {
-        return nullptr;
-    }
-    return sd_flash_attention_device_rule(ggml_backend_reg_name(reg), ggml_backend_dev_description(device));
+    return traits;
 }
 
 static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t backend, int length, int head_size, bool flash) {
@@ -78,24 +49,14 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
             return false;
         }
         build_flash_attention_probe(capability, backend, 512, 64, true);
-        if (!capability.supported()) {
-            LOG_INFO("flash attention auto: %s -> off (unsupported probe graph)", name);
+        const FlashAttentionAutoDecision decision =
+            sd_flash_attention_auto_decision(backend_traits(backend, capability.supported()));
+        if (decision.action == FlashAttentionAutoAction::off) {
+            LOG_INFO("flash attention auto: %s -> off (%s)", name, decision.reason);
             return false;
         }
-        if (sd_backend_is_cpu(backend)) {
-            LOG_INFO("flash attention auto: %s -> on (CPU)", name);
-            return true;
-        }
-        if (sd_backend_supports_cuda_mma(backend)) {
-            LOG_INFO("flash attention auto: %s -> on (CUDA MMA)", name);
-            return true;
-        }
-        if (sd_backend_supports_hip_mma(backend)) {
-            LOG_INFO("flash attention auto: %s -> on (HIP MMA)", name);
-            return true;
-        }
-        if (const char* device_rule = backend_device_rule(backend)) {
-            LOG_INFO("flash attention auto: %s -> on (%s)", name, device_rule);
+        if (decision.action == FlashAttentionAutoAction::on) {
+            LOG_INFO("flash attention auto: %s -> on (%s)", name, decision.reason);
             return true;
         }
         std::vector<BackendProbeCase> cases;
