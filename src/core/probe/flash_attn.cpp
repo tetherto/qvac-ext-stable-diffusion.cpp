@@ -37,28 +37,38 @@ static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t
     graph.output        = flash && !used_flash ? nullptr : output;
 }
 
-bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
+FlashAttentionAutoAction sd_flash_attention_auto_action(ggml_backend_t backend, FlashAttentionWorkload workload) {
+    if (backend == nullptr) {
+        return FlashAttentionAutoAction::off;
+    }
+    const char* name          = ggml_backend_name(backend);
+    const char* workload_name = sd_flash_attention_workload_name(workload);
+    try {
+        BackendProbeGraph capability(backend);
+        if (capability.ctx == nullptr) {
+            LOG_INFO("flash attention auto: %s, %s -> off (probe graph unavailable)", name, workload_name);
+            return FlashAttentionAutoAction::off;
+        }
+        build_flash_attention_probe(capability, backend, 512, 64, true);
+        const FlashAttentionAutoDecision decision =
+            sd_flash_attention_auto_decision(backend_traits(backend, capability.supported()), workload);
+        if (decision.action != FlashAttentionAutoAction::measure) {
+            LOG_INFO("flash attention auto: %s, %s -> %s (%s)", name, workload_name,
+                     decision.action == FlashAttentionAutoAction::on ? "on" : "off", decision.reason);
+        }
+        return decision.action;
+    } catch (const std::exception& error) {
+        LOG_WARN("flash attention auto: %s, %s -> off (probe failed: %s)", name, workload_name, error.what());
+        return FlashAttentionAutoAction::off;
+    }
+}
+
+bool sd_measure_flash_attention(ggml_backend_t backend, int n_threads) {
     if (backend == nullptr) {
         return false;
     }
     const char* name = ggml_backend_name(backend);
     try {
-        BackendProbeGraph capability(backend);
-        if (capability.ctx == nullptr) {
-            LOG_INFO("flash attention auto: %s -> off (probe graph unavailable)", name);
-            return false;
-        }
-        build_flash_attention_probe(capability, backend, 512, 64, true);
-        const FlashAttentionAutoDecision decision =
-            sd_flash_attention_auto_decision(backend_traits(backend, capability.supported()));
-        if (decision.action == FlashAttentionAutoAction::off) {
-            LOG_INFO("flash attention auto: %s -> off (%s)", name, decision.reason);
-            return false;
-        }
-        if (decision.action == FlashAttentionAutoAction::on) {
-            LOG_INFO("flash attention auto: %s -> on (%s)", name, decision.reason);
-            return true;
-        }
         std::vector<BackendProbeCase> cases;
         for (const auto& shape : {std::array<int, 2>{512, 64}, std::array<int, 2>{1024, 128}}) {
             BackendProbeCase test;

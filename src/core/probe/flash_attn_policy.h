@@ -16,6 +16,11 @@ struct FlashAttentionBackendTraits {
     const char* description    = nullptr;
 };
 
+enum class FlashAttentionWorkload {
+    denoiser,
+    other,
+};
+
 enum class FlashAttentionAutoAction {
     off,
     on,
@@ -43,7 +48,11 @@ inline bool sd_flash_attention_description_has_tokens(const char* description,
     return true;
 }
 
-inline const char* sd_flash_attention_device_rule(const char* registry_name, const char* description) {
+inline const char* sd_flash_attention_workload_name(FlashAttentionWorkload workload) {
+    return workload == FlashAttentionWorkload::denoiser ? "denoiser" : "other modules";
+}
+
+inline const char* sd_flash_attention_device_rule(const char* registry_name, const char* description, FlashAttentionWorkload workload) {
     if (registry_name == nullptr || description == nullptr) {
         return nullptr;
     }
@@ -51,13 +60,15 @@ inline const char* sd_flash_attention_device_rule(const char* registry_name, con
         sd_flash_attention_description_has_tokens(description, {"NVIDIA", "RTX"})) {
         return "Vulkan NVIDIA RTX";
     }
-    if (std::strcmp(registry_name, "OpenCL") == 0 && std::strstr(description, "Adreno") != nullptr) {
-        return "OpenCL Adreno";
+    if (workload == FlashAttentionWorkload::denoiser && std::strcmp(registry_name, "OpenCL") == 0 &&
+        std::strstr(description, "Adreno") != nullptr) {
+        return "OpenCL Adreno denoiser";
     }
     return nullptr;
 }
 
-inline FlashAttentionAutoDecision sd_flash_attention_auto_decision(const FlashAttentionBackendTraits& traits) {
+inline FlashAttentionAutoDecision sd_flash_attention_auto_decision(const FlashAttentionBackendTraits& traits,
+                                                                   FlashAttentionWorkload workload) {
     if (!traits.probe_graph_supported) {
         return {FlashAttentionAutoAction::off, "unsupported probe graph"};
     }
@@ -70,7 +81,7 @@ inline FlashAttentionAutoDecision sd_flash_attention_auto_decision(const FlashAt
     if (traits.hip_mma) {
         return {FlashAttentionAutoAction::on, "HIP MMA"};
     }
-    if (const char* device_rule = sd_flash_attention_device_rule(traits.registry_name, traits.description)) {
+    if (const char* device_rule = sd_flash_attention_device_rule(traits.registry_name, traits.description, workload)) {
         return {FlashAttentionAutoAction::on, device_rule};
     }
     return {FlashAttentionAutoAction::measure, nullptr};

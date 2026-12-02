@@ -286,8 +286,10 @@ flags. The context copies the string.
 ## Flash attention (`--flash-attn on|off|auto`)
 
 `--flash-attn` defaults to `auto`. Selection happens while creating the model
-context, before inference, and is cached once per compute backend in that context.
-Parameter-storage backends are not benchmarked.
+context, before inference. The timing result is cached once per compute backend in
+that context; the shortcuts below are decided separately for the diffusion model and
+for the other modules, so they can differ on one backend. Parameter-storage backends
+are not benchmarked.
 
 The option also accepts module assignments, using the same module aliases as
 `--backend`:
@@ -322,9 +324,10 @@ ignoring their settings.
   support for the FA probe graph. Vulkan devices whose description identifies
   NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
   also skip timing. This is a device-name heuristic and needs no CUDA runtime.
-  OpenCL devices whose description contains `Adreno` skip timing as well: the
-  probe shapes are too small for Adreno, where flash attention is 2.6x faster on
-  a 4096-token CFG UNet step and avoids a 3.2 GB attention buffer at 768x768.
+  On OpenCL devices whose description contains `Adreno`, the diffusion model
+  skips timing as well: the probe shapes are too small for its attention, where
+  flash attention is 2.6x faster on a 4096-token CFG UNet step and avoids a 3.2 GB
+  attention buffer at 768x768. The other modules on Adreno are still benchmarked.
   Unsupported graphs are disabled; other configurations, including older or
   unknown HIP architectures and other Vulkan and OpenCL devices, are benchmarked.
 

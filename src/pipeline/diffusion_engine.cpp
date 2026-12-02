@@ -964,6 +964,7 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
         return false;
     }
     flash_attn_by_backend.clear();
+    flash_attn_action_by_backend.clear();
     conv2d_direct_by_backend.clear();
     flux2_metal_vae_conv2d_by_backend.clear();
     conv3d_direct_by_backend.clear();
@@ -1291,6 +1292,22 @@ bool StableDiffusionGGML::build_extension_runners() {
     return true;
 }
 
+bool StableDiffusionGGML::flash_attention_on_backend(ggml_backend_t backend, FlashAttentionWorkload workload) {
+    const auto key = std::make_pair(backend, workload);
+    auto action    = flash_attn_action_by_backend.find(key);
+    if (action == flash_attn_action_by_backend.end()) {
+        action = flash_attn_action_by_backend.emplace(key, sd_flash_attention_auto_action(backend, workload)).first;
+    }
+    if (action->second != FlashAttentionAutoAction::measure) {
+        return action->second == FlashAttentionAutoAction::on;
+    }
+    auto measured = flash_attn_by_backend.find(backend);
+    if (measured == flash_attn_by_backend.end()) {
+        measured = flash_attn_by_backend.emplace(backend, sd_measure_flash_attention(backend, n_threads)).first;
+    }
+    return measured->second;
+}
+
 bool StableDiffusionGGML::flash_attention_for(SDBackendModule module) {
     const auto& params     = config_->params;
     const std::string mode = flash_attn_assignment.get(module);
@@ -1308,16 +1325,15 @@ bool StableDiffusionGGML::flash_attention_for(SDBackendModule module) {
             return module == SDBackendModule::DIFFUSION;
         }
     }
+    const FlashAttentionWorkload workload =
+        module == SDBackendModule::DIFFUSION ? FlashAttentionWorkload::denoiser : FlashAttentionWorkload::other;
     auto backends    = backend_manager.runtime_backends(module);
     bool enabled     = !backends.empty();
     bool any_enabled = false;
     for (auto backend : backends) {
-        auto it = flash_attn_by_backend.find(backend);
-        if (it == flash_attn_by_backend.end()) {
-            it = flash_attn_by_backend.emplace(backend, sd_probe_flash_attention(backend, n_threads)).first;
-        }
-        enabled     = enabled && it->second;
-        any_enabled = any_enabled || it->second;
+        const bool backend_enabled = flash_attention_on_backend(backend, workload);
+        enabled                    = enabled && backend_enabled;
+        any_enabled                = any_enabled || backend_enabled;
     }
     if (any_enabled && !enabled) {
         LOG_INFO("flash attention auto: %s -> off (compute devices disagree)", sd_backend_module_name(module));
