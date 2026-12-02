@@ -76,6 +76,77 @@ images of the exported size. Other sizes and tiled or circular decoding use
 the GGML VAE. Reference encoding and the denoiser also use the existing GGML
 runners.
 
+## Core ML denoiser on macOS
+
+The first denoising step of each sampling run uses GGML, which caches every
+layer's K/V for the prefix (prompt and reference images). With
+`--coreml-diffusion` (`sd_ctx_params_t.coreml_diffusion_path`), the later
+steps run on Core ML: the target image's tokens attend to that prefix and to
+themselves. The prefix length is a flexible input, so one export serves any
+prompt and reference layout. GGML still loads the denoiser for the first step.
+
+Export from the official Diffusers `transformer/` folder
+([Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1/tree/d26bb61231c349cf6b7896fa83353113880e1ba3/transformer))
+with the same Python packages as the decoder. Each chunk holds eight layers
+with 8-bit k-means palettes (1.75–1.83 GB, 7.1 GB in total). Run one chunk per
+process; each converts in about 5 minutes and palettizes in about 20 minutes on
+an M3 Ultra.
+
+```sh
+for k in 1 2 3 4; do
+  python script/coreml/export_qwen_image_21_coreml.py chunk \
+    --weights /path/to/Qwen-Image-2.1/transformer --size 512x512 \
+    --output qwen21_dit_512 --chunk $k
+done
+```
+
+Pass the folder with `--coreml-diffusion qwen21_dit_512`. Sizes the folder was
+not exported for use GGML for every step. LoRAs are rejected. Core ML uses
+CPU and GPU by default; set `SD_COREML_COMPUTE_UNITS` to override this.
+
+To check an export, capture a GGML step and compare the chunks with it:
+
+```sh
+SDCPP_QWEN21_CAPTURE_DIR=fixture ./build/bin/sd-cli ... --steps 3
+python script/coreml/export_qwen_image_21_coreml.py verify \
+  --weights /path/to/transformer --fixture fixture --output qwen21_dit_512
+```
+
+`check` runs the same step in PyTorch, in FP32 or FP16. The residual stream is
+divided by 16 (`--rescale`), an exact rewrite, because every read of it goes
+through a LayerNorm without affine parameters. This keeps FP16 activations
+finite.
+
+Measured on a Mac Studio with an M3 Ultra (96 GB) running macOS 26.7.1, at
+512×512 with 30 Euler steps, CFG 6 and seed 42. The `sd-cli` numbers are the
+second run of each configuration.
+
+| Configuration | Text encoding | Sampling | Decode | Image |
+| --- | --- | --- | --- | --- |
+| GGML Metal | 4.40 s | 118.49 s | 2.47 s | 125.38 s |
+| Core ML decoder | 4.36 s | 118.48 s | 0.59 s | 123.45 s |
+| Core ML denoiser and decoder | 4.50 s | 64.99 s | 0.57 s | 70.08 s |
+| Same, `sd-server`, second request | 0.27 s | 60.91 s | – | 61.69 s |
+
+A Core ML step takes 1.04 s against about 2.0 s for each GGML Metal pass.
+Against a captured GGML step, its output has a normalized RMSE of 0.069 and a
+cosine similarity of 0.998. PyTorch in FP32 gives 0.067, so most of this gap
+comes from the Q4_K GGML weights. The full images share their composition with
+Metal's at 28.3 dB PSNR; repeated runs are identical. Reference editing at
+512×512 with one reference took 82.88 s of sampling against 128.65 s on Metal
+(29.5 dB PSNR).
+
+On this machine the Neural Engine is slower than the GPU for this model: four
+real layers took 152–216 ms each on CPU and Neural Engine against 34 ms on CPU
+and GPU. Int8 linear weight quantization also takes 149 ms per layer on the
+GPU, so the export uses palettes. In `sd-server`, the text encoder loads once.
+Later requests reuse its weights.
+
+Peak resident memory rises from 11.2 GB to 19.3 GB, because GGML keeps its
+denoiser loaded for the first step and Core ML expands the palettes on the GPU.
+The first load of the chunks in a new process took 18.4 s; later loads took
+4.3 s.
+
 ## Validation and limits
 
 Validated with the model files above on RTX 5090 device 0 using CUDA 13.3.

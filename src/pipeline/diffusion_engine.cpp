@@ -1,5 +1,6 @@
 #include "model/diffusion/coreml_unet_runner.h"
 #include "model/diffusion/flux_coreml_runner.h"
+#include "model/diffusion/qwen_image_2_1_coreml_runner.h"
 #include "diffusion_engine.h"
 
 #include <algorithm>
@@ -1174,11 +1175,17 @@ bool StableDiffusionGGML::build_core_runners() {
             return false;
         }
     }
-    const bool flux_takes_coreml = coreml_flux_model && coreml_flux_model->is_coreml_requested();
+    auto coreml_qwen_model = std::dynamic_pointer_cast<QwenImage21CoreMLRunner>(diffusion_model);
+    if (coreml_qwen_model && coreml_qwen_model->is_coreml_requested() && !coreml_qwen_model->is_coreml_ready()) {
+        LOG_ERROR("Core ML Qwen-Image-2.1 denoiser was requested but could not be loaded");
+        return false;
+    }
+    const bool flux_takes_coreml = (coreml_flux_model && coreml_flux_model->is_coreml_requested()) ||
+                                   (coreml_qwen_model && coreml_qwen_model->is_coreml_requested());
     if (strlen(SAFE_STR(config_->params.coreml_diffusion_path)) > 0 && !flux_takes_coreml) {
         auto coreml_unet = std::dynamic_pointer_cast<CoreMLUNetRunner>(diffusion_model);
         if (!coreml_unet) {
-            LOG_ERROR("coreml_diffusion_path supports SD 1.x/2.x and SDXL UNets (including SDXS) and FLUX.2-klein");
+            LOG_ERROR("coreml_diffusion_path supports SD 1.x/2.x and SDXL UNets (including SDXS), FLUX.2-klein and Qwen-Image-2.1");
             return false;
         }
         if (!coreml_unet->is_coreml_ready()) {
@@ -2008,6 +2015,12 @@ bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_coun
     auto coreml_flux_model = std::dynamic_pointer_cast<FluxCoreMLRunner>(diffusion_model);
     if (!all_loras.empty() && coreml_flux_model && coreml_flux_model->is_coreml_requested()) {
         LOG_ERROR("LoRA requests are not supported by the Core ML FLUX.2 denoiser");
+        last_lora_apply_result = {false, false};
+        return false;
+    }
+    auto coreml_qwen_model = std::dynamic_pointer_cast<QwenImage21CoreMLRunner>(diffusion_model);
+    if (!all_loras.empty() && coreml_qwen_model && coreml_qwen_model->is_coreml_requested()) {
+        LOG_ERROR("LoRA requests are not supported by the Core ML Qwen-Image-2.1 denoiser");
         last_lora_apply_result = {false, false};
         return false;
     }
