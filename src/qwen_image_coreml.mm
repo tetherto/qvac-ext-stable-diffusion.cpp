@@ -27,8 +27,9 @@ namespace {
 
     struct Function {
         std::string name;  // empty for a single-function model
-        int64_t latent_h = 0;
+        int64_t latent_h = 0;  // fixed size, or the largest one when any_size is set
         int64_t latent_w = 0;
+        bool any_size    = false;
         NSArray<MLModel*>* __strong stages = nil;  // loaded on first use
     };
 
@@ -66,16 +67,32 @@ namespace {
         return true;
     }
 
-    bool latent_size(const std::vector<MLModelDescription*>& stages, int64_t* h, int64_t* w) {
+    // A latent input declared with size ranges (export --size any) takes every size up to the ranges' upper bounds.
+    bool latent_size(const std::vector<MLModelDescription*>& stages, int64_t* h, int64_t* w, bool* any_size) {
         for (MLModelDescription* stage : stages) {
-            std::vector<int64_t> shape = sd_coreml::declared_shape(stage.inputDescriptionsByName[@"latent"]);
-            if (shape.size() == 4 && shape[0] == 1 && shape[1] == kChannels) {
-                *h = shape[2];
-                *w = shape[3];
-                return true;
+            MLFeatureDescription* latent = stage.inputDescriptionsByName[@"latent"];
+            std::vector<int64_t> shape   = sd_coreml::declared_shape(latent);
+            if (shape.size() != 4 || shape[0] != 1 || shape[1] != kChannels)
+                continue;
+            MLMultiArrayShapeConstraint* constraint = latent.multiArrayConstraint.shapeConstraint;
+            *any_size = constraint.type == MLMultiArrayShapeConstraintTypeRange;
+            if (*any_size && constraint.sizeRangeForDimension.count == 4) {
+                NSRange rh = constraint.sizeRangeForDimension[2].rangeValue;
+                NSRange rw = constraint.sizeRangeForDimension[3].rangeValue;
+                *h         = static_cast<int64_t>(rh.location + rh.length);
+                *w         = static_cast<int64_t>(rw.location + rw.length);
+            } else {
+                *any_size = false;
+                *h        = shape[2];
+                *w        = shape[3];
             }
+            return true;
         }
         return false;
+    }
+
+    bool accepts(const Function& f, int64_t h, int64_t w) {
+        return f.any_size ? h <= f.latent_h && w <= f.latent_w : h == f.latent_h && w == f.latent_w;
     }
 
     MLMultiArray* f32_array(const float* data, NSArray<NSNumber*>* shape, std::string* error) {
@@ -175,7 +192,7 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
             }
             Function f;
             f.name = name;
-            if (!latent_size(stages, &f.latent_h, &f.latent_w)) {
+            if (!latent_size(stages, &f.latent_h, &f.latent_w, &f.any_size)) {
                 *error = "Core ML Qwen-Image-2.1 model needs a [1, 64, h, w] 'latent' input";
                 return false;
             }
@@ -210,7 +227,8 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
         }
         std::string sizes;
         for (const Function& f : model->functions)
-            sizes += " " + std::to_string(f.latent_w * 16) + "x" + std::to_string(f.latent_h * 16);
+            sizes += std::string(f.any_size ? " any up to " : " ") + std::to_string(f.latent_w * 16) + "x" +
+                     std::to_string(f.latent_h * 16);
         LOG_INFO("%s: %zu chunk(s), %d layers, sizes:%s, compute units %s", kTag, model->urls.size(), model->layers,
                  sizes.c_str(), sd_coreml::compute_units_name(model->compute_units));
         return model.release();
@@ -229,7 +247,7 @@ bool qwen_image_coreml_supports(const QwenImageCoreMLModel* model, int64_t laten
     if (model == nullptr)
         return false;
     for (const Function& f : model->functions) {
-        if (f.latent_h == latent_h && f.latent_w == latent_w)
+        if (accepts(f, latent_h, latent_w))
             return true;
     }
     return false;
@@ -301,7 +319,7 @@ bool qwen_image_coreml_predict(QwenImageCoreMLModel* model,
         }
         Function* f = nullptr;
         for (Function& candidate : model->functions) {
-            if (candidate.latent_h == latent_h && candidate.latent_w == latent_w)
+            if (f == nullptr && accepts(candidate, latent_h, latent_w))
                 f = &candidate;
         }
         if (f == nullptr) {
@@ -349,7 +367,7 @@ bool qwen_image_coreml_predict(QwenImageCoreMLModel* model,
         }
         MLMultiArray* array = [result featureValueForName:@"output"].multiArrayValue;
         if (array == nil || !sd_coreml::copy_output(array, kChannels * tokens, output, kTag)) {
-            *error = "Core ML output must be [1, 64, h, w]";
+            *error = "Core ML output must hold [1, 64, h, w] values";
             return false;
         }
         return true;

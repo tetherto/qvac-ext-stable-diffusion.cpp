@@ -12,7 +12,8 @@
 //   latent [1, 64, h, w] f32, timesteps [1] f32 on the [0, 1000] scale,
 //   rope_cos and rope_sin [1, 1, h*w, 64] f32 for the target tokens,
 //   prefix_k_<i> [1, 32, P, 128] and prefix_v_<i> [1, P, 32, 128] f16 for layer i, P flexible.
-// The last chunk returns output [1, 64, h, w]. A multifunction model holds one function per image size.
+// The last chunk returns output [1, 64, h, w] or [1, 64, h*w]. An export with size ranges on latent takes every
+// size up to their upper bounds; a multifunction model holds one function per fixed image size.
 // Compute units default to CPU and GPU; SD_COREML_COMPUTE_UNITS overrides them.
 struct QwenImageCoreMLModel;
 

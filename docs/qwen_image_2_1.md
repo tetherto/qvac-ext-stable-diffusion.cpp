@@ -64,15 +64,19 @@ and NumPy 1.26.4. The exporter uses FP32 to preserve RGB and alpha.
 
 ```sh
 python script/coreml/convert_qwen_image_21_decoder.py \
-  --vae /path/to/Qwen-Image-2.1/vae --size 512x512 \
-  --out qwen-image-21-vae-512.mlpackage
-xcrun coremlcompiler compile qwen-image-21-vae-512.mlpackage .
+  --vae /path/to/Qwen-Image-2.1/vae --size 512x512,768x768,1024x768,1024x1024 \
+  --out qwen-image-21-vae.mlpackage
+xcrun coremlcompiler compile qwen-image-21-vae.mlpackage .
 ```
 
-Pass `--model-args qwen_image_2_1_coreml_decoder=qwen-image-21-vae-512.mlmodelc`
+Several sizes give a multifunction model (macOS 15 or later) with one function
+per size. The functions share one copy of the weights, so four sizes take
+966 MB, the same as one.
+
+Pass `--model-args qwen_image_2_1_coreml_decoder=qwen-image-21-vae.mlmodelc`
 alongside the usual model and VAE paths. The same key is accepted by the C API
 in `sd_ctx_params_t.model_args`. Core ML uses CPU and GPU to decode untiled
-images of the exported size. Other sizes and tiled or circular decoding use
+images of the exported sizes. Other sizes and tiled or circular decoding use
 the GGML VAE. Reference encoding and the denoiser also use the existing GGML
 runners.
 
@@ -82,8 +86,9 @@ The first denoising step of each sampling run uses GGML, which caches every
 layer's K/V for the prefix (prompt and reference images). With
 `--coreml-diffusion` (`sd_ctx_params_t.coreml_diffusion_path`), the later
 steps run on Core ML: the target image's tokens attend to that prefix and to
-themselves. The prefix length is a flexible input, so one export serves any
-prompt and reference layout. GGML still loads the denoiser for the first step.
+themselves. The prefix length and the image size are flexible inputs, so one
+export serves any prompt, reference layout, and image size up to 2048×2048
+(`--max-size`). GGML still loads the denoiser for the first step.
 
 Export from the official Diffusers `transformer/` folder
 ([Qwen/Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1/tree/d26bb61231c349cf6b7896fa83353113880e1ba3/transformer))
@@ -95,13 +100,12 @@ an M3 Ultra.
 ```sh
 for k in 1 2 3 4; do
   python script/coreml/export_qwen_image_21_coreml.py chunk \
-    --weights /path/to/Qwen-Image-2.1/transformer --size 512x512 \
-    --output qwen21_dit_512 --chunk $k
+    --weights /path/to/Qwen-Image-2.1/transformer --output qwen21_dit --chunk $k
 done
 ```
 
-Pass the folder with `--coreml-diffusion qwen21_dit_512`. Sizes the folder was
-not exported for use GGML for every step. LoRAs are rejected. Core ML uses
+Pass the folder with `--coreml-diffusion qwen21_dit`. `--size WIDTHxHEIGHT`
+exports one fixed size instead; other sizes then use GGML for every step. LoRAs are rejected. Core ML uses
 CPU and GPU by default; set `SD_COREML_COMPUTE_UNITS` to override this.
 
 To check an export, capture a GGML step and compare the chunks with it:
@@ -109,7 +113,7 @@ To check an export, capture a GGML step and compare the chunks with it:
 ```sh
 SDCPP_QWEN21_CAPTURE_DIR=fixture ./build/bin/sd-cli ... --steps 3
 python script/coreml/export_qwen_image_21_coreml.py verify \
-  --weights /path/to/transformer --fixture fixture --output qwen21_dit_512
+  --weights /path/to/transformer --fixture fixture --output qwen21_dit
 ```
 
 `check` runs the same step in PyTorch, in FP32 or FP16. The residual stream is
@@ -135,6 +139,21 @@ comes from the Q4_K GGML weights. The full images share their composition with
 Metal's at 28.3 dB PSNR; repeated runs are identical. Reference editing at
 512×512 with one reference took 82.88 s of sampling against 128.65 s on Metal
 (29.5 dB PSNR).
+
+With one any-size export and a decoder holding four sizes, `sd-server`
+requests after a 512×512 warm-up took:
+
+| Size | Metal sampling | Core ML sampling | Metal image | Core ML image | PSNR |
+| --- | --- | --- | --- | --- | --- |
+| 512×512 | 114.70 s | 62.71 s | 116.49 s | 63.11 s | 26.1 dB |
+| 768×768 | 259.23 s | 138.00 s | 263.49 s | 144.45 s | 35.8 dB |
+| 1024×768 | 353.54 s | 184.80 s | 359.22 s | 190.89 s | 34.9 dB |
+| 1024×1024 | 474.94 s | 248.86 s | 482.36 s | 255.44 s | 30.3 dB |
+
+Against captured GGML steps at the three larger sizes, the output has a
+normalized RMSE of 0.054–0.080. Each decoder function loads on the first
+latent of its size: in a new compile cache this took about 6 s, from a warm
+cache 2.2 s at 1024×1024. Later decodes took 0.56–0.94 s.
 
 On this machine the Neural Engine is slower than the GPU for this model: four
 real layers took 152–216 ms each on CPU and Neural Engine against 34 ms on CPU

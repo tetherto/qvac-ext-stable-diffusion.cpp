@@ -43,19 +43,18 @@ def load_weights(folder, wanted, torch):
     return weights
 
 
-def build_step(torch, weights, lo, hi, latent_h, latent_w, dtype, rescale=1.0):
+def build_step(torch, weights, lo, hi, dtype, rescale=1.0):
     """The cached-prefix step restricted to layers [lo, hi).
 
     Inputs (Core ML order): the first chunk takes latent, timesteps, rope_cos, rope_sin; later chunks take
     hidden_<lo>, mod, temb, rope_cos, rope_sin. Every chunk takes prefix_k_<i> [1, 32, P, 128] and prefix_v_<i> [1, P, 32, 128]
-    for its layers. The last chunk returns output [1, 64, h, w]; the others return hidden_<hi> (and mod and temb
-    from the first chunk).
+    for its layers. The last chunk returns output [1, 64, h*w]; the others return hidden_<hi> (and mod and temb
+    from the first chunk). No image size is fixed in the graph.
 
     rescale divides the residual stream by a power of two. Every read of the stream is a LayerNorm without affine
     parameters, so with eps scaled to match this changes nothing but keeps FP16 activations finite.
     """
     F = torch.nn.functional
-    tokens = latent_h * latent_w
 
     def param(name, scale=1.0):
         value = weights[name].float() * scale
@@ -85,9 +84,9 @@ def build_step(torch, weights, lo, hi, latent_h, latent_w, dtype, rescale=1.0):
             scale1, gate1, scale2, gate2 = mod.chunk(4, -1)
             eps = 1e-6 / (rescale * rescale)
             h = F.layer_norm(x, (HIDDEN,), eps=eps) * (1 + scale1)
-            q = self.rms(F.linear(h, self.q).view(1, tokens, HEADS, HEAD_DIM), self.norm_q).transpose(1, 2)
-            k = self.rms(F.linear(h, self.k).view(1, tokens, HEADS, HEAD_DIM), self.norm_k).transpose(1, 2)
-            v = F.linear(h, self.v).view(1, tokens, HEADS, HEAD_DIM).transpose(1, 2)
+            q = self.rms(F.linear(h, self.q).view(1, -1, HEADS, HEAD_DIM), self.norm_q).transpose(1, 2)
+            k = self.rms(F.linear(h, self.k).view(1, -1, HEADS, HEAD_DIM), self.norm_k).transpose(1, 2)
+            v = F.linear(h, self.v).view(1, -1, HEADS, HEAD_DIM).transpose(1, 2)
 
             def rope(t):  # interleaved pairs, as GGML's Rope::apply_rope
                 a, b = t[..., 0::2], t[..., 1::2]
@@ -96,7 +95,7 @@ def build_step(torch, weights, lo, hi, latent_h, latent_w, dtype, rescale=1.0):
             k = torch.cat((prefix_k, rope(k)), 2)
             v = torch.cat((prefix_v.transpose(1, 2), v), 2)
             attention = F.scaled_dot_product_attention(rope(q), k, v)
-            attention = attention.transpose(1, 2).reshape(1, tokens, HIDDEN)
+            attention = attention.transpose(1, 2).reshape(1, -1, HIDDEN)
             x = x + torch.tanh(gate1) * F.linear(attention, self.o)
             h = F.layer_norm(x, (HIDDEN,), eps=eps) * (1 + scale2)
             return x + torch.tanh(gate2) * F.linear(F.silu(F.linear(h, self.gate)) * F.linear(h, self.proj), self.out)
@@ -127,7 +126,7 @@ def build_step(torch, weights, lo, hi, latent_h, latent_w, dtype, rescale=1.0):
                 embedding = torch.cat((torch.cos(angles), torch.sin(angles)), -1).to(dtype)
                 temb = F.silu(F.linear(F.silu(F.linear(embedding, self.time_1)), self.time_2))
                 mod = F.linear(temb, self.modulation)
-                x = F.linear(latent.to(dtype).permute(0, 2, 3, 1).reshape(1, tokens, CHANNELS), self.img_in)
+                x = F.linear(latent.to(dtype).flatten(2).transpose(1, 2), self.img_in)
             else:
                 x, mod, temb, cos, sin = args[:5]
             cos, sin = cos.to(dtype), sin.to(dtype)
@@ -138,7 +137,8 @@ def build_step(torch, weights, lo, hi, latent_h, latent_w, dtype, rescale=1.0):
             scale = F.linear(temb, self.norm_out)[:, None]
             x = F.layer_norm(x, (HIDDEN,), eps=1e-6 / (rescale * rescale)) * (1 + scale)
             x = F.linear(x, self.proj_out)
-            return x.reshape(1, latent_h, latent_w, CHANNELS).permute(0, 3, 1, 2).float()
+            # [1, 64, h*w] has the memory order of the latent, so no size is baked into the graph.
+            return x.transpose(1, 2).float()
 
     return Step().eval()
 
@@ -187,7 +187,7 @@ def check(args, np, torch):
     dtype = {"fp32": torch.float32, "fp16": torch.float16}[args.dtype]
     print(f"Loading the transformer as {dtype} ({w * 16}x{h * 16}, {prefix} prefix tokens)", flush=True)
     weights = load_weights(args.weights, lambda name: True, torch)
-    step = build_step(torch, weights, 0, LAYERS, h, w, dtype, args.rescale)
+    step = build_step(torch, weights, 0, LAYERS, dtype, args.rescale)
     del weights
     gc.collect()
     peak = {"value": 0.0}
@@ -244,17 +244,22 @@ def export_chunk(args, np, torch):
     final = args.output / f"chunk{args.chunk}.mlmodelc"
     if final.exists():
         raise SystemExit(f"{final} already exists")
-    width, height = (int(v) for v in args.size.lower().split("x"))
-    if width % 16 or height % 16:
-        raise SystemExit("--size must be a multiple of 16 in each dimension")
+    flexible = args.size == "any"
+    if flexible:
+        width = height = 512  # trace example; the exported model takes any size up to --max-size
+    else:
+        width, height = (int(v) for v in args.size.lower().split("x"))
+        if width % 16 or height % 16:
+            raise SystemExit("--size must be a multiple of 16 in each dimension, or 'any'")
     h, w, tokens = height // 16, width // 16, (height // 16) * (width // 16)
-    print(f"Chunk {args.chunk}: layers {lo}-{hi - 1}, {width}x{height}", flush=True)
+    print(f"Chunk {args.chunk}: layers {lo}-{hi - 1}, " +
+          (f"any size up to {args.max_size}x{args.max_size}" if flexible else f"{width}x{height}"), flush=True)
     started = time.perf_counter()
     shared = (("img_in.", "time_text_embed.", "modulation.") if lo == 0 else ()) + \
              (("norm_out.", "proj_out.") if hi == LAYERS else ())
     layers = tuple(f"transformer_blocks.{i}." for i in range(lo, hi))
     weights = load_weights(args.weights, lambda name: name.startswith(shared + layers), torch)
-    step = build_step(torch, weights, lo, hi, h, w, torch.float16, args.rescale)
+    step = build_step(torch, weights, lo, hi, torch.float16, args.rescale)
     del weights
     gc.collect()
 
@@ -277,6 +282,13 @@ def export_chunk(args, np, torch):
     del step
     gc.collect()
     prefix_dim = ct.RangeDim(lower_bound=1, upper_bound=args.max_prefix, default=example_prefix)
+    if flexible:
+        # Core ML's GPU runs dynamic shapes, so one function serves every image size.
+        side = ct.RangeDim(lower_bound=1, upper_bound=args.max_size // 16, default=h)
+        token_dim = ct.RangeDim(lower_bound=1, upper_bound=(args.max_size // 16) ** 2, default=tokens)
+        shapes.update({"latent": (1, CHANNELS, side, ct.RangeDim(lower_bound=1, upper_bound=args.max_size // 16, default=w)),
+                       "rope_cos": (1, 1, token_dim, HEAD_DIM // 2), "rope_sin": (1, 1, token_dim, HEAD_DIM // 2),
+                       f"hidden_{lo}": (1, token_dim, HIDDEN)})
     inputs = []
     for name in names:
         if name.startswith("prefix_k_"):
@@ -364,7 +376,9 @@ def main():
     parser.add_argument("--output", type=Path, help="chunk: output folder")
     parser.add_argument("--chunk", type=int, help="chunk: which chunk to export (1-based)")
     parser.add_argument("--cuts", default="8,16,24", help="chunk: layer indices to cut before")
-    parser.add_argument("--size", default="512x512", help="chunk: WIDTHxHEIGHT, multiples of 16")
+    parser.add_argument("--size", default="any",
+                        help="chunk: 'any' for every size up to --max-size, or one fixed WIDTHxHEIGHT (multiples of 16)")
+    parser.add_argument("--max-size", type=int, default=2048, help="chunk: largest width or height for --size any")
     parser.add_argument("--max-prefix", type=int, default=8192, help="chunk: largest prefix length accepted")
     parser.add_argument("--palette-bits", type=int, choices=(0, 6, 8), default=8, help="chunk: 0 keeps FP16 weights")
     parser.add_argument("--kmeans-workers", type=int, default=8)
