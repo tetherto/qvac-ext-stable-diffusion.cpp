@@ -162,6 +162,24 @@ ggml_tensor* ggml_ext_conv_2d_pointwise_as_linear(ggml_context* ctx, ggml_tensor
 // True when the backend runs every op on the way from input to result. Reshapes, views and permutes are not asked.
 bool ggml_ext_ops_supported(const ggml_tensor* result, const ggml_tensor* input, const ggml_ext_op_support_t& supports);
 
+// ggml_ext_conv_2d in the form the backend runs: a pointwise convolution as a matrix product when asked for and supported.
+ggml_tensor* ggml_ext_conv_2d_routed(ggml_context* ctx,
+                                     ggml_tensor* x,
+                                     ggml_tensor* w,
+                                     ggml_tensor* b,
+                                     int s0,
+                                     int s1,
+                                     int p0,
+                                     int p1,
+                                     int d0,
+                                     int d1,
+                                     bool direct,
+                                     bool circular_x,
+                                     bool circular_y,
+                                     float scale,
+                                     bool pointwise_as_linear,
+                                     const ggml_ext_op_support_t& supports);
+
 ggml_tensor* ggml_ext_conv_2d_direct_subsampled(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, int s0, int s1, int p0, int p1, int d0, int d1);
 
 // w: [OC，IC, KD, 1 * 1]

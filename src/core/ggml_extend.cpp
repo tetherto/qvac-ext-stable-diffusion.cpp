@@ -588,6 +588,35 @@ ggml_tensor* ggml_ext_conv_2d(ggml_context* ctx,
     return x;
 }
 
+static bool ggml_ext_conv_2d_can_run_as_linear(const ggml_tensor* w, const Conv2dGeometry& geometry, bool direct, float scale) {
+    return direct && scale == 1.f && ggml_ext_conv_2d_is_pointwise(w, geometry.s0, geometry.s1, geometry.p0, geometry.p1);
+}
+
+ggml_tensor* ggml_ext_conv_2d_routed(ggml_context* ctx,
+                                     ggml_tensor* x,
+                                     ggml_tensor* w,
+                                     ggml_tensor* b,
+                                     int s0,
+                                     int s1,
+                                     int p0,
+                                     int p1,
+                                     int d0,
+                                     int d1,
+                                     bool direct,
+                                     bool circular_x,
+                                     bool circular_y,
+                                     float scale,
+                                     bool pointwise_as_linear,
+                                     const ggml_ext_op_support_t& supports) {
+    if (pointwise_as_linear && ggml_ext_conv_2d_can_run_as_linear(w, {s0, s1, p0, p1, d0, d1}, direct, scale)) {
+        ggml_tensor* linear = ggml_ext_conv_2d_pointwise_as_linear(ctx, x, w, b);
+        if (ggml_ext_ops_supported(linear, x, supports)) {
+            return linear;
+        }
+    }
+    return ggml_ext_conv_2d(ctx, x, w, b, s0, s1, p0, p1, d0, d1, direct, circular_x, circular_y, scale, supports);
+}
+
 ggml_tensor* ggml_ext_conv_3d(ggml_context* ctx,
                               ggml_backend_t backend,
                               ggml_tensor* x,

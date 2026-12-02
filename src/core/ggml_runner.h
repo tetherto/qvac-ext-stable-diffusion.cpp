@@ -13,10 +13,12 @@
 #include <vector>
 
 #include "core/compute_workspace.h"
+#include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "vae_fallback.hpp"
 #include "core/ggml_graph_cut.h"
 #include "core/graph_signature.h"
+#include "core/measurement_cache.h"
 #include "core/runner_cache.h"
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
@@ -47,6 +49,8 @@ struct WeightAdapter {
             bool circular_x = false;
             bool circular_y = false;
             float scale     = 1.f;
+            bool pointwise_as_linear = false;
+            ggml_ext_op_support_t supports;
         } conv2d;
     };
     virtual ggml_tensor* patch_weight(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* weight, const std::string& weight_name) = 0;
@@ -162,13 +166,7 @@ private:
     size_t logged_segment_count_     = 0;
     ggml_status last_compute_status_ = GGML_STATUS_SUCCESS;
 
-    struct FullMeasurementCache {
-        sd::GraphSignature signature = 0;
-        ggml_backend_t backend       = nullptr;
-        sd::ComputeWorkspace::Measurement measurement;
-        size_t measured_graphs = 0;
-    };
-    FullMeasurementCache full_measurement_cache_;
+    sd::MeasurementCache full_measurement_cache_;
 
     sd::ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
     sd::ComputeWorkspace::Measurement measure_full_graph(ggml_cgraph* graph);
@@ -425,7 +423,7 @@ public:
 
     ggml_status last_compute_status() const { return last_compute_status_; }
 
-    size_t full_graph_measurement_count() const { return full_measurement_cache_.measured_graphs; }
+    size_t full_graph_measurement_count() const { return full_measurement_cache_.measured_graphs(); }
 
     void set_vae_auto_cpu_fallback(bool enabled, float memory_ratio = 0.9f,
                                    ggml_backend_t cpu_backend = nullptr);

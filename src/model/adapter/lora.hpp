@@ -1346,20 +1346,22 @@ public:
         if (forward_params.op_type == ForwardParams::op_type_t::OP_LINEAR) {
             out = ggml_ext_linear(ctx, x, w, b, forward_params.linear.force_prec_f32, forward_params.linear.scale);
         } else {  // OP_CONV2D
-            out = ggml_ext_conv_2d(ctx,
-                                   x,
-                                   w,
-                                   b,
-                                   forward_params.conv2d.s0,
-                                   forward_params.conv2d.s1,
-                                   forward_params.conv2d.p0,
-                                   forward_params.conv2d.p1,
-                                   forward_params.conv2d.d0,
-                                   forward_params.conv2d.d1,
-                                   forward_params.conv2d.direct,
-                                   forward_params.conv2d.circular_x,
-                                   forward_params.conv2d.circular_y,
-                                   forward_params.conv2d.scale);
+            out = ggml_ext_conv_2d_routed(ctx,
+                                          x,
+                                          w,
+                                          b,
+                                          forward_params.conv2d.s0,
+                                          forward_params.conv2d.s1,
+                                          forward_params.conv2d.p0,
+                                          forward_params.conv2d.p1,
+                                          forward_params.conv2d.d0,
+                                          forward_params.conv2d.d1,
+                                          forward_params.conv2d.direct,
+                                          forward_params.conv2d.circular_x,
+                                          forward_params.conv2d.circular_y,
+                                          forward_params.conv2d.scale,
+                                          forward_params.conv2d.pointwise_as_linear,
+                                          forward_params.conv2d.supports);
         }
         for (auto& lora_model : lora_models) {
             ggml_tensor* out_diff = lora_model->get_out_diff(ctx, backend, x, w, forward_params, prefix + "weight");
