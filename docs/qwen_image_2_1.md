@@ -147,6 +147,13 @@ denoiser loaded for the first step and Core ML expands the palettes on the GPU.
 The first load of the chunks in a new process took 18.4 s; later loads took
 4.3 s.
 
+Core ML keeps its compiled GPU programs in the process's cache folder (7.6 GB
+for `sd-cli` after these runs). When the disk is nearly full, macOS can delete
+files from it. Core ML then logs `resources.bin missing` or `Original module
+missing`, and in one run the decoder then aborted with an MPSGraph assertion.
+Keep free disk space, or delete `~/Library/Caches/<program>/com.apple.e5rt.e5bundlecache`
+so Core ML compiles the models again.
+
 ## Validation and limits
 
 Validated with the model files above on RTX 5090 device 0 using CUDA 13.3.

@@ -136,10 +136,11 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
         LOG_INFO("Qwen-Image-2.1: captured a cached-prefix step to %s", dir.string().c_str());
     }
 
-    std::optional<sd::Tensor<float>> compute_cached_prefix_step(const sd::Tensor<float>& x,
-                                                                const sd::Tensor<float>& timesteps,
-                                                                const Qwen::QwenImage21PrefixCache& cache,
-                                                                const sd::Tensor<float>& pe) override {
+    bool compute_cached_prefix_step(const sd::Tensor<float>& x,
+                                    const sd::Tensor<float>& timesteps,
+                                    const Qwen::QwenImage21PrefixCache& cache,
+                                    const sd::Tensor<float>& pe,
+                                    sd::Tensor<float>& result) override {
         const int64_t w = x.shape()[0], h = x.shape()[1], tokens = w * h, pairs = config.head_dim / 2;
         const char* capture_dir = std::getenv("SDCPP_QWEN21_CAPTURE_DIR");
         if (capture_dir && capture_dir[0] != '\0' && !captured) {
@@ -149,11 +150,11 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
             pending->cache          = cache;
             pending->timestep       = timesteps.data()[0];
             split_rope(pe, tokens, pairs, pending->cos, pending->sin);
-            return std::nullopt;
+            return false;
         }
 #ifdef SD_USE_COREML
         if (coreml == nullptr || pe.numel() != 4 * tokens * pairs || !qwen_image_coreml_supports(coreml, h, w))
-            return std::nullopt;
+            return false;
         std::string error;
         if (!qwen_image_coreml_has_prefix(coreml, cache.name, cache.prefix_length)) {
             // The prefix was just stored by a GGML step; copy it once per sampling run.
@@ -164,7 +165,7 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
             };
             if (!qwen_image_coreml_store_prefix(coreml, cache.name, cache.prefix_length, fill, &error)) {
                 LOG_ERROR("Core ML Qwen-Image-2.1: %s", error.c_str());
-                return sd::Tensor<float>();
+                return true;
             }
             LOG_DEBUG("Core ML Qwen-Image-2.1: copied a %" PRId64 "-token prefix in %lld ms", cache.prefix_length,
                       static_cast<long long>(ggml_time_ms() - start_ms));
@@ -176,18 +177,20 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
         if (!qwen_image_coreml_predict(coreml, cache.name, x.data(), h, w, timesteps.data()[0], cos.data(), sin.data(),
                                        output.data(), &error)) {
             LOG_ERROR("Core ML Qwen-Image-2.1 prediction failed: %s", error.c_str());
-            return sd::Tensor<float>();
+            return true;
         }
         for (int64_t i = 0; i < output.numel(); ++i) {
             if (!std::isfinite(output.data()[i])) {
                 LOG_ERROR("Core ML Qwen-Image-2.1 returned a non-finite value");
-                return sd::Tensor<float>();
+                return true;
             }
         }
         LOG_DEBUG("Core ML Qwen-Image-2.1 step took %lld ms", static_cast<long long>(ggml_time_ms() - start_ms));
-        return output;
+        result = std::move(output);
+        return true;
 #else
-        return std::nullopt;
+        (void)result;
+        return false;
 #endif
     }
 

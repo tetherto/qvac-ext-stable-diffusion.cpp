@@ -1,8 +1,6 @@
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 
-#include <optional>
-
 #include "core/pe_cache.h"
 #include "model/diffusion/qwen_image.hpp"
 
@@ -487,12 +485,13 @@ namespace Qwen {
         }
 
         // A subclass can run a step whose prefix K/V are already cached (every step after the first) on another
-        // backend. std::nullopt runs the GGML graph; an empty tensor reports an error.
-        virtual std::optional<sd::Tensor<float>> compute_cached_prefix_step(const sd::Tensor<float>& /*x*/,
-                                                                            const sd::Tensor<float>& /*timesteps*/,
-                                                                            const QwenImage21PrefixCache& /*cache*/,
-                                                                            const sd::Tensor<float>& /*pe*/) {
-            return std::nullopt;
+        // backend. Returning false runs the GGML graph; returning true with an empty output reports an error.
+        virtual bool compute_cached_prefix_step(const sd::Tensor<float>& /*x*/,
+                                                const sd::Tensor<float>& /*timesteps*/,
+                                                const QwenImage21PrefixCache& /*cache*/,
+                                                const sd::Tensor<float>& /*pe*/,
+                                                sd::Tensor<float>& /*output*/) {
+            return false;
         }
 
         // Called after a step has stored (or replaced) the prefix K/V under cache.name.
@@ -544,8 +543,9 @@ namespace Qwen {
                 cache.mode = has_prefix_cache(cache) ? QwenImage21PrefixCache::Mode::REUSE : QwenImage21PrefixCache::Mode::STORE;
             }
             if (cache.mode == QwenImage21PrefixCache::Mode::REUSE && !measure_mode_enabled()) {
-                if (auto external = compute_cached_prefix_step(x, *inputs.timesteps, cache, rope_pe(layout, true))) {
-                    return std::move(*external);
+                sd::Tensor<float> external;
+                if (compute_cached_prefix_step(x, *inputs.timesteps, cache, rope_pe(layout, true), external)) {
+                    return external;
                 }
             }
             bool flash_attn_used = true;
