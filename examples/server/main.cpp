@@ -15,7 +15,7 @@
 #include "runtime.h"
 
 #ifdef HAVE_INDEX_HTML
-#include "frontend/dist/gen_index_html.h"
+#include <gen_index_html.h>
 #endif
 
 static void print_usage(const char* argv0, const std::vector<ArgOptions>& options_list) {

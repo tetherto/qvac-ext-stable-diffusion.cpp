@@ -107,6 +107,41 @@ frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
 - The default video flow shift is 12. The audio stream is mapped internally to
   its shift of 3, so the regular samplers can operate on the packed AV latent.
 
+## NVIDIA DGX Spark (GB10)
+
+To build Spark FlashAttention, select a GGML revision that supports it. On an
+ARM64 CUDA build targeting `121a-real`, pass `-DGGML_CUDA_H3_FLASH_ATTN=ON` to
+include the pinned FlashAttention and CUTLASS sources. The Spark image sets
+this option. Standalone builds default to standard GGML CUDA kernels without
+the dependency downloads. Use `-DGGML_CUDA_GRAPHS=OFF` for the tested configuration.
+
+For offline builds with Spark FlashAttention enabled, set
+`FETCHCONTENT_SOURCE_DIR_GGML_SPARK_FLASH` and
+`FETCHCONTENT_SOURCE_DIR_GGML_SPARK_CUTLASS` to the unpacked pinned sources.
+
+MiniMax-H3 video requests without reference images, reference videos, or
+reference audio default to EasyCache on a single NVIDIA GB10 CUDA device, with
+a threshold of `0.40` over the `0.10` to `0.90` sampling window. Automatic
+caching resolves to disabled for requests with reference inputs. EasyCache can
+change the rendered frames and stereo audio. Explicit cache settings take
+precedence over these defaults.
+
+Standard GGML CUDA attention and regular Q4_K projections are the default. To
+reproduce the benchmark using the full FL2VA model and original VAEs, also set:
+
+- Set `GGML_CUDA_H3_FLASH_ATTN=1` to use the optimized FlashAttention kernel
+  for eligible operations.
+- Set `GGML_CUDA_H3_BF16_PROJECTIONS=1` to use BF16 cuBLAS with FP32
+  accumulation for the main Q4_K projections.
+
+To request the same cache settings explicitly, pass
+`--cache-mode easycache --cache-option threshold=0.40,start=0.10,end=0.90`.
+In a server request, set `cache_mode` to `easycache` and `cache_option` to
+`threshold=0.40,start=0.10,end=0.90`.
+
+Use `--cache-mode disabled` in the CLI or `"cache_mode": "disabled"` in a server
+request to turn off caching explicitly.
+
 ## Strix ROCm (gfx1151)
 
 Build with the [ROCm instructions](build.md#build-with-hipblas) and target `gfx1151` for

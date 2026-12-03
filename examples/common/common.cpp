@@ -1679,9 +1679,9 @@ ArgOptions SDGenerationParams::get_options() {
             return -1;
         }
         cache_mode = argv_to_utf8(index, argv);
-        if (cache_mode != "easycache" && cache_mode != "ucache" &&
+        if (cache_mode != "disabled" && cache_mode != "easycache" && cache_mode != "ucache" &&
             cache_mode != "dbcache" && cache_mode != "taylorseer" && cache_mode != "cache-dit" && cache_mode != "spectrum") {
-            fprintf(stderr, "error: invalid cache mode '%s', must be 'easycache', 'ucache', 'dbcache', 'taylorseer', 'cache-dit', or 'spectrum'\n", cache_mode.c_str());
+            fprintf(stderr, "error: invalid cache mode '%s', must be 'disabled', 'easycache', 'ucache', 'dbcache', 'taylorseer', 'cache-dit', or 'spectrum'\n", cache_mode.c_str());
             return -1;
         }
         return 1;
@@ -1869,7 +1869,7 @@ ArgOptions SDGenerationParams::get_options() {
          on_audio_arg},
         {"",
          "--cache-mode",
-         "caching method: 'easycache' (DiT), 'ucache' (UNET), 'dbcache'/'taylorseer'/'cache-dit' (DiT block-level), 'spectrum' (UNET/DiT Chebyshev+Taylor forecasting)",
+         "caching method: 'disabled', 'easycache' (DiT), 'ucache' (UNET), 'dbcache'/'taylorseer'/'cache-dit' (DiT block-level), 'spectrum' (UNET/DiT Chebyshev+Taylor forecasting)",
          on_cache_mode_arg},
         {"",
          "--cache-option",
@@ -3062,7 +3062,9 @@ sd_vid_gen_params_t SDGenerationParams::to_sd_vid_gen_params_t() {
     params.fps                       = fps;
     params.vace_strength             = vace_strength;
     params.vae_tiling_params         = vae_tiling_params;
-    params.cache                     = cache_params;
+    if (!cache_mode.empty() || !cache_option.empty()) {
+        params.cache = cache_params;
+    }
     params.hires.enabled             = hires_enabled;
     params.hires.upscaler            = resolved_hires_upscaler;
     params.hires.model_path          = hires_upscaler_model_path.empty() ? nullptr : hires_upscaler_model_path.c_str();
