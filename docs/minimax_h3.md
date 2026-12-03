@@ -119,10 +119,12 @@ For offline builds with Spark FlashAttention enabled, set
 `FETCHCONTENT_SOURCE_DIR_GGML_SPARK_FLASH` and
 `FETCHCONTENT_SOURCE_DIR_GGML_SPARK_CUTLASS` to the unpacked pinned sources.
 
-MiniMax-H3 video requests using a single NVIDIA GB10 CUDA device default to
-EasyCache with a threshold of `0.40` over the `0.10` to `0.90` sampling window.
-EasyCache can change the rendered frames and stereo audio. Explicit cache
-settings take precedence over the default.
+MiniMax-H3 video requests without reference images, reference videos, or
+reference audio default to EasyCache on a single NVIDIA GB10 CUDA device, with
+a threshold of `0.40` over the `0.10` to `0.90` sampling window. Automatic
+caching resolves to disabled for requests with reference inputs. EasyCache can
+change the rendered frames and stereo audio. Explicit cache settings take
+precedence over these defaults.
 
 Standard GGML CUDA attention and regular Q4_K projections are the default. To
 reproduce the benchmark using the full FL2VA model and original VAEs, also set:

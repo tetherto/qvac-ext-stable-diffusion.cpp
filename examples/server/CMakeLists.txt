@@ -19,7 +19,6 @@ if(SD_SERVER_BUILD_FRONTEND AND EXISTS "${FRONTEND_DIR}")
         message(STATUS "pnpm found: ${PNPM_EXECUTABLE}")
 
         set(HAVE_FRONTEND_BUILD ON)
-        find_package(Git REQUIRED)
         set(FRONTEND_SOURCE_DIR "${FRONTEND_DIR}")
         set(FRONTEND_DIR "${CMAKE_CURRENT_BINARY_DIR}/frontend-build")
         set(GENERATED_HTML_HEADER "${FRONTEND_DIR}/dist/gen_index_html.h")
@@ -28,7 +27,6 @@ if(SD_SERVER_BUILD_FRONTEND AND EXISTS "${FRONTEND_DIR}")
             COMMAND "${CMAKE_COMMAND}"
                 "-DFRONTEND_SOURCE_DIR=${FRONTEND_SOURCE_DIR}"
                 "-DFRONTEND_BUILD_DIR=${FRONTEND_DIR}"
-                "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/prepare_frontend.cmake"
             COMMENT "Preparing the bundled frontend source"
             VERBATIM

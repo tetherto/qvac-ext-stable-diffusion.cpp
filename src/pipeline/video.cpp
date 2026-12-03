@@ -24,6 +24,10 @@
 
 namespace sd::pipeline {
 
+    static bool has_minimax_h3_references(const sd_vid_gen_params_t& params) {
+        return params.ref_images_count > 0 || params.ref_videos_count > 0 || params.ref_audios_count > 0;
+    }
+
     static sd_audio_t* waveform_to_sd_audio(const StableDiffusionGGML* sd,
                                             const sd::Tensor<float>& waveform) {
         if (sd == nullptr || waveform.empty()) {
@@ -520,9 +524,7 @@ namespace sd::pipeline {
                                                                     request->fps);
             latents.audio_latent = make_minimax_h3_empty_audio_latent(latents.audio_length);
 
-            bool has_references = sd_vid_gen_params->ref_images_count > 0 ||
-                                  sd_vid_gen_params->ref_videos_count > 0 ||
-                                  sd_vid_gen_params->ref_audios_count > 0;
+            const bool has_references = has_minimax_h3_references(*sd_vid_gen_params);
             if (has_references && (!start_image.empty() || !end_image.empty())) {
                 LOG_ERROR("MiniMax-H3 keyframes and Ref2VA references cannot be used together");
                 return std::nullopt;
@@ -1658,13 +1660,13 @@ namespace sd::pipeline {
         return description != nullptr && std::strcmp(description, "NVIDIA GB10") == 0;
     }
 
-    void resolve_auto_video_cache(sd_cache_params_t& cache, SDVersion version,
-                                  const std::vector<ggml_backend_t>& backends) {
+    void resolve_auto_video_cache(sd_vid_gen_params_t& params, SDVersion version, const std::vector<ggml_backend_t>& backends) {
         constexpr float spark_easycache_threshold = 0.40f;
         constexpr float spark_easycache_start     = 0.10f;
         constexpr float spark_easycache_end       = 0.90f;
-        cache.mode = SD_CACHE_DISABLED;
-        if (use_spark_h3_cache_default(version, backends)) {
+        auto& cache                               = params.cache;
+        cache.mode                                = SD_CACHE_DISABLED;
+        if (!has_minimax_h3_references(params) && use_spark_h3_cache_default(version, backends)) {
             cache.mode            = SD_CACHE_EASYCACHE;
             cache.reuse_threshold = spark_easycache_threshold;
             cache.start_percent   = spark_easycache_start;
@@ -1705,9 +1707,8 @@ namespace sd::pipeline {
 
         sd_vid_gen_params_t processed_params = *sd_vid_gen_params;
         sd_vid_gen_params                    = &processed_params;
-        auto& cache                          = processed_params.cache;
-        if (cache.mode == SD_CACHE_AUTO) {
-            resolve_auto_video_cache(cache, sd->version, sd->backend_manager.runtime_backends(SDBackendModule::DIFFUSION));
+        if (processed_params.cache.mode == SD_CACHE_AUTO) {
+            resolve_auto_video_cache(processed_params, sd->version, sd->backend_manager.runtime_backends(SDBackendModule::DIFFUSION));
         }
 
         GenerationRequest request(sd, sd_vid_gen_params);
