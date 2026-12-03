@@ -43,16 +43,32 @@ if(sd_ggml_rope_flux_ext_decl)
 endif()
 
 # Probe the selected source headers; QVAC and Leejet carry different extensions.
-function(sd_check_ggml_feature feature header)
-    foreach(symbol IN LISTS ARGN)
-        file(STRINGS "${sd_ggml_public_include}/${header}" declaration REGEX "${symbol}")
-        if(NOT declaration)
-            return()
-        endif()
-    endforeach()
-    target_compile_definitions(${SD_LIB} PUBLIC ${feature}=1)
+function(sd_check_ggml_feature feature header symbol)
+    file(STRINGS "${sd_ggml_public_include}/${header}" declaration REGEX "${symbol}")
+    if(declaration)
+        target_compile_definitions(${SD_LIB} PUBLIC ${feature}=1)
+    endif()
 endfunction()
-sd_check_ggml_feature(SD_GGML_HAS_FP8 ggml.h GGML_TYPE_F8_E4M3 GGML_TYPE_F8_E5M2)
+
+function(sd_check_ggml_fp8)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${sd_ggml_public_include}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    unset(SD_GGML_FP8_COMPILES CACHE)
+    check_cxx_source_compiles("#include <ggml.h>
+        void sd_check_fp8_types() {
+            (void) GGML_TYPE_F8_E4M3;
+            (void) GGML_TYPE_F8_E5M2;
+        }" SD_GGML_FP8_COMPILES)
+    cmake_pop_check_state()
+    if(SD_GGML_FP8_COMPILES)
+        target_compile_definitions(${SD_LIB} PUBLIC SD_GGML_HAS_FP8=1)
+    endif()
+endfunction()
+
+sd_check_ggml_fp8()
 sd_check_ggml_feature(SD_GGML_HAS_I8_TENSORWISE ggml.h ggml_mul_mat_i8_tensorwise)
 sd_check_ggml_feature(SD_GGML_HAS_SAGE_ATTN ggml.h ggml_sage_attn)
 sd_check_ggml_feature(SD_GGML_HAS_ROPE_APPLY ggml.h ggml_rope_apply)
