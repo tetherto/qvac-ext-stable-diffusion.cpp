@@ -114,6 +114,14 @@ add_executable(test-spatial-transformer-tokens test-spatial-transformer-tokens.c
 target_link_libraries(test-spatial-transformer-tokens PRIVATE stable-diffusion)
 add_test(NAME test-spatial-transformer-tokens COMMAND test-spatial-transformer-tokens)
 
+add_executable(test-convert-norm-types test-convert-norm-types.cpp)
+target_link_libraries(test-convert-norm-types PRIVATE stable-diffusion)
+add_test(NAME test-convert-norm-types COMMAND test-convert-norm-types)
+
+add_executable(test-flash-attention-auto test-flash-attention-auto.cpp)
+target_include_directories(test-flash-attention-auto PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME test-flash-attention-auto COMMAND test-flash-attention-auto)
+
 # CoreML sidecars. Needs fixtures from tests/coreml/make_fixtures.py (coremltools), so it is not an add_test:
 #   python tests/coreml/make_fixtures.py build/coreml-fixtures && build/bin/test-coreml build/coreml-fixtures
 if(SD_COREML AND NOT SD_BUILD_SHARED_LIBS)

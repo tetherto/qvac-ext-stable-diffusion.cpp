@@ -16,6 +16,7 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_graph_cut.h"
+#include "core/probe/flash_attn_policy.h"
 #include "core/tensor.hpp"
 #include "core/util.h"
 #include "model/adapter/lora.hpp"
@@ -49,6 +50,7 @@ class StableDiffusionGGML {
 public:
     SDBackendManager backend_manager;
     std::unordered_map<ggml_backend_t, bool> flash_attn_by_backend;
+    std::map<std::pair<ggml_backend_t, FlashAttentionWorkload>, FlashAttentionAutoAction> flash_attn_action_by_backend;
     SDBackendAssignment flash_attn_assignment;
     SDBackendAssignment conv_direct_assignment;
     std::unordered_map<ggml_backend_t, bool> conv2d_direct_by_backend;
@@ -368,6 +370,7 @@ public:
     bool build_extension_runners();
 
     bool validate_and_load_runners();
+    bool flash_attention_on_backend(ggml_backend_t backend, FlashAttentionWorkload workload);
     bool flash_attention_for(SDBackendModule module);
     bool conv_direct_for(SDBackendModule module, bool conv3d);
 

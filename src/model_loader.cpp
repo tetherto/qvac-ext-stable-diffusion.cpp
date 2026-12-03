@@ -1007,17 +1007,19 @@ void ModelLoader::set_wtype_override(ggml_type wtype, std::string tensor_type_ru
     for (auto& [name, tensor_storage] : tensor_storage_map) {
         tensor_storage.expected_type = tensor_storage.is_comfy_int8_tensorwise ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
         ggml_type dst_type           = wtype;
+        bool explicit_rule           = false;
         for (const auto& tensor_type_rule : map_rules) {
             std::regex pattern(tensor_type_rule.first);
             if (std::regex_search(name, pattern)) {
-                dst_type = tensor_type_rule.second;
+                dst_type      = tensor_type_rule.second;
+                explicit_rule = true;
                 break;
             }
         }
         if (dst_type == GGML_TYPE_COUNT) {
             continue;
         }
-        if (!tensor_should_be_converted(tensor_storage, dst_type)) {
+        if (!tensor_should_be_converted(tensor_storage, dst_type, explicit_rule)) {
             continue;
         }
         if (tensor_storage.is_comfy_int8_tensorwise && ggml_is_quantized(dst_type)) {
@@ -1958,9 +1960,16 @@ bool ModelLoader::load_tensors(std::map<std::string, ggml_tensor*>& tensors,
     return true;
 }
 
-bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage, ggml_type type) const {
+static bool is_one_dimensional(const TensorStorage& tensor_storage) {
+    return tensor_storage.nelements() == tensor_storage.ne[0];
+}
+
+bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage, ggml_type type, bool explicit_rule) const {
     const std::string& name = tensor_storage.name;
     if (tensor_storage.is_int8_tensorwise) {
+        return false;
+    }
+    if (!explicit_rule && type != GGML_TYPE_COUNT && ggml_is_quantized(type) && is_one_dimensional(tensor_storage)) {
         return false;
     }
     if (type != GGML_TYPE_COUNT) {
