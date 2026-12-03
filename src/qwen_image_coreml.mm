@@ -37,14 +37,22 @@ namespace qwen_coreml {
         NSArray<MLModel*>* __strong stages = nil;  // loaded on first use
     };
 
+    bool is_prefix_input(NSString* name) {
+        return [name isEqualToString:@"context"] || [name isEqualToString:@"ref_tokens"] ||
+               [name isEqualToString:@"prefix_index"] || [name isEqualToString:@"prefix_mask"] ||
+               [name isEqualToString:@"prefix_rope_cos"] || [name isEqualToString:@"prefix_rope_sin"] ||
+               [name isEqualToString:@"key_bias"];
+    }
+
     bool is_engine_input(NSString* name) {
         return [name isEqualToString:@"latent"] || [name isEqualToString:@"timesteps"] ||
                [name isEqualToString:@"rope_cos"] || [name isEqualToString:@"rope_sin"] ||
-               [name hasPrefix:@"prefix_k_"] || [name hasPrefix:@"prefix_v_"];
+               [name hasPrefix:@"prefix_k_"] || [name hasPrefix:@"prefix_v_"] || is_prefix_input(name);
     }
 
-    // Every chunk input is an engine input or an earlier chunk's output, and the last chunk returns output.
-    bool check_stages(const std::vector<MLModelDescription*>& stages, int* layers, std::string* error) {
+    // Every chunk input is an engine input or an earlier chunk's output, and the last chunk returns output. A model
+    // that takes the new prefix (context) must return new_k_<i> and new_v_<i> for every layer.
+    bool check_stages(const std::vector<MLModelDescription*>& stages, int* layers, bool* computes_prefix, std::string* error) {
         NSMutableSet<NSString*>* produced = [NSMutableSet set];
         int count                         = 0;
         for (size_t i = 0; i < stages.size(); ++i) {
@@ -67,7 +75,17 @@ namespace qwen_coreml {
             *error = "the last chunk has no 'output'";
             return false;
         }
-        *layers = count;
+        *layers          = count;
+        *computes_prefix = stages.front().inputDescriptionsByName[@"context"] != nil;
+        for (int layer = 0; *computes_prefix && layer < count; ++layer) {
+            for (NSString* kind in @[ @"k", @"v" ]) {
+                NSString* name = [NSString stringWithFormat:@"new_%@_%d", kind, layer];
+                if (![produced containsObject:name]) {
+                    *error = std::string("the chunks take a new prefix but do not return ") + name.UTF8String;
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
@@ -156,15 +174,48 @@ namespace qwen_coreml {
         return shape == std::vector<int64_t>{1, kChannels, h, w} || shape == std::vector<int64_t>{1, kChannels, h * w};
     }
 
-    MLMultiArray* f32_array(const float* data, NSArray<NSNumber*>* shape, std::string* error) {
+    MLMultiArray* copy_array(const void* data, size_t element_size, MLMultiArrayDataType type, NSArray<NSNumber*>* shape,
+                             std::string* error) {
         NSError* ns_error   = nil;
-        MLMultiArray* array = [[MLMultiArray alloc] initWithShape:shape dataType:MLMultiArrayDataTypeFloat32 error:&ns_error];
+        MLMultiArray* array = [[MLMultiArray alloc] initWithShape:shape dataType:type error:&ns_error];
         if (array == nil) {
             *error = ns_error ? ns_error.localizedDescription.UTF8String : "allocation failed";
             return nil;
         }
-        std::memcpy(array.dataPointer, data, static_cast<size_t>(array.count) * sizeof(float));
+        std::memcpy(array.dataPointer, data, static_cast<size_t>(array.count) * element_size);
         return array;
+    }
+
+    MLMultiArray* f32_array(const float* data, NSArray<NSNumber*>* shape, std::string* error) {
+        return copy_array(data, sizeof(float), MLMultiArrayDataTypeFloat32, shape, error);
+    }
+
+    // Runs stages in order; each takes its inputs from values, and their outputs are added to values.
+    bool run_stages(NSArray<MLModel*>* stages, NSMutableDictionary<NSString*, MLFeatureValue*>* values, const char* what,
+                    std::string* error) {
+        for (NSUInteger i = 0; i < stages.count; ++i) {
+            MLModel* stage                                        = stages[i];
+            NSMutableDictionary<NSString*, MLFeatureValue*>* feed = [NSMutableDictionary dictionary];
+            for (NSString* name in stage.modelDescription.inputDescriptionsByName) {
+                MLFeatureValue* value = values[name];
+                if (value == nil) {
+                    *error = std::string(what) + " chunk " + std::to_string(i + 1) + " input is unavailable: " + name.UTF8String;
+                    return false;
+                }
+                feed[name] = value;
+            }
+            NSError* ns_error                     = nil;
+            MLDictionaryFeatureProvider* provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feed error:&ns_error];
+            id<MLFeatureProvider> result          = provider ? [stage predictionFromFeatures:provider error:&ns_error] : nil;
+            if (result == nil) {
+                *error = std::string(what) + " chunk " + std::to_string(i + 1) + ": " +
+                         (ns_error ? ns_error.localizedDescription.UTF8String : "prediction failed");
+                return false;
+            }
+            for (NSString* name in result.featureNames)
+                values[name] = [result featureValueForName:name];
+        }
+        return true;
     }
 
 }  // namespace qwen_coreml
@@ -172,8 +223,9 @@ namespace qwen_coreml {
 struct QwenImageCoreMLModel {
     std::vector<NSURL*> urls;
     MLComputeUnits compute_units = MLComputeUnitsCPUAndGPU;
-    std::vector<qwen_coreml::Function> functions;
-    int layers = 0;
+    std::vector<qwen_coreml::Function> functions;  // one per image size or size range
+    int layers           = 0;
+    bool computes_prefix = false;  // the step also takes a new prefix and returns its K/V
     struct Prefix {
         int64_t length = 0;
         NSDictionary<NSString*, MLFeatureValue*>* __strong values = nil;
@@ -246,8 +298,9 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
                 listed[i][f.name] = f.description;
         }
         auto add_function = [&](const std::string& name, const std::vector<MLModelDescription*>& stages) {
-            int layers = 0;
-            if (!qwen_coreml::check_stages(stages, &layers, error)) {
+            int layers           = 0;
+            bool computes_prefix = false;
+            if (!qwen_coreml::check_stages(stages, &layers, &computes_prefix, error)) {
                 *error = "Core ML Qwen-Image-2.1 function '" + name + "': " + *error;
                 return false;
             }
@@ -261,22 +314,26 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
                 *error = "Core ML Qwen-Image-2.1 function '" + name + "': " + *error;
                 return false;
             }
-            if (model->layers != 0 && model->layers != layers) {
-                *error = "Core ML Qwen-Image-2.1 functions take different numbers of layers";
+            if (!model->functions.empty() && (model->layers != layers || model->computes_prefix != computes_prefix)) {
+                *error = "Core ML Qwen-Image-2.1 functions take different numbers of layers or prefix inputs";
                 return false;
             }
-            model->layers = layers;
+            model->layers          = layers;
+            model->computes_prefix = computes_prefix;
             model->functions.push_back(f);
             return true;
         };
+        auto stages_of = [&](const std::string& name) {
+            std::vector<MLModelDescription*> stages;
+            for (const auto& chunk : listed) {
+                auto it = chunk.find(name);
+                stages.push_back(it == chunk.end() ? nil : it->second);
+            }
+            return stages;
+        };
         if (!listed[0].empty()) {
             for (const auto& [name, description] : listed[0]) {
-                std::vector<MLModelDescription*> stages;
-                for (const auto& chunk : listed) {
-                    auto it = chunk.find(name);
-                    stages.push_back(it == chunk.end() ? nil : it->second);
-                }
-                if (!add_function(name, stages))
+                if (!add_function(name, stages_of(name)))
                     return nullptr;
             }
         } else {
@@ -294,8 +351,9 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
         for (const qwen_coreml::Function& f : model->functions)
             sizes += std::string(f.any_size ? " any up to " : " ") + std::to_string(f.latent_w * 16) + "x" +
                      std::to_string(f.latent_h * 16);
-        LOG_INFO("%s: %zu chunk(s), %d layers, sizes:%s, compute units %s", qwen_coreml::kTag, model->urls.size(), model->layers,
-                 sizes.c_str(), sd_coreml::compute_units_name(model->compute_units));
+        LOG_INFO("%s: %zu chunk(s), %d layers, sizes:%s%s, compute units %s", qwen_coreml::kTag, model->urls.size(),
+                 model->layers, sizes.c_str(), model->computes_prefix ? ", computes the prefix" : "",
+                 sd_coreml::compute_units_name(model->compute_units));
         return model.release();
     }
 }
@@ -410,70 +468,116 @@ bool qwen_image_coreml_predict(QwenImageCoreMLModel* model,
                                const float* rope_cos,
                                const float* rope_sin,
                                float* output,
-                               std::string* error) {
+                               std::string* error,
+                               const QwenImageCoreMLPrefixInputs* new_prefix) {
     @autoreleasepool {
+        using qwen_coreml::copy_array;
+        using qwen_coreml::f32_array;
+        using qwen_coreml::kHeadDim;
+        using qwen_coreml::kHeads;
+        using qwen_coreml::kRopePairs;
         std::lock_guard<std::mutex> lock(model->mutex);
+        if (new_prefix != nullptr && !model->computes_prefix) {
+            *error = "this Core ML model takes the prefix K/V from GGML; export it with the prefix inputs";
+            return false;
+        }
         auto prefix = model->prefixes.find(prefix_key);
-        if (prefix == model->prefixes.end()) {
+        if (new_prefix == nullptr && prefix == model->prefixes.end()) {
             *error = "no cached prefix for " + prefix_key;
             return false;
         }
-        qwen_coreml::Function* f = nullptr;
+        const int64_t prefix_length = new_prefix ? new_prefix->prefix_length : prefix->second.length;
+        qwen_coreml::Function* f    = nullptr;
         for (qwen_coreml::Function& candidate : model->functions) {
-            if (f == nullptr && qwen_coreml::accepts(candidate, latent_h, latent_w, prefix->second.length))
+            if (f == nullptr && qwen_coreml::accepts(candidate, latent_h, latent_w, prefix_length))
                 f = &candidate;
         }
         if (f == nullptr) {
             *error = "no Core ML function for a " + std::to_string(latent_w * 16) + "x" + std::to_string(latent_h * 16) +
-                     " image with a " + std::to_string(prefix->second.length) + "-token prefix";
+                     " image with a " + std::to_string(prefix_length) + "-token prefix";
             return false;
         }
         if (f->stages == nil && !model->load(*f, error))
             return false;
 
-        const int64_t tokens                             = latent_h * latent_w;
-        NSMutableDictionary<NSString*, MLFeatureValue*>* values = [prefix->second.values mutableCopy];
-        MLMultiArray* z   = qwen_coreml::f32_array(latent, @[ @1, @(qwen_coreml::kChannels), @(latent_h), @(latent_w) ], error);
-        MLMultiArray* t   = qwen_coreml::f32_array(&timestep, @[ @1 ], error);
-        MLMultiArray* cos = qwen_coreml::f32_array(rope_cos, @[ @1, @1, @(tokens), @(qwen_coreml::kRopePairs) ], error);
-        MLMultiArray* sin = qwen_coreml::f32_array(rope_sin, @[ @1, @1, @(tokens), @(qwen_coreml::kRopePairs) ], error);
-        if (z == nil || t == nil || cos == nil || sin == nil)
+        const int64_t tokens = latent_h * latent_w;
+        NSMutableDictionary<NSString*, MLFeatureValue*>* values = [NSMutableDictionary dictionary];
+        auto put = [&](NSString* name, MLMultiArray* array) {
+            if (array != nil)
+                values[name] = [MLFeatureValue featureValueWithMultiArray:array];
+            return array != nil;
+        };
+        if (!put(@"latent", f32_array(latent, @[ @1, @(qwen_coreml::kChannels), @(latent_h), @(latent_w) ], error)) ||
+            !put(@"timesteps", f32_array(&timestep, @[ @1 ], error)) ||
+            !put(@"rope_cos", f32_array(rope_cos, @[ @1, @1, @(tokens), @(kRopePairs) ], error)) ||
+            !put(@"rope_sin", f32_array(rope_sin, @[ @1, @1, @(tokens), @(kRopePairs) ], error)))
             return false;
-        values[@"latent"]    = [MLFeatureValue featureValueWithMultiArray:z];
-        values[@"timesteps"] = [MLFeatureValue featureValueWithMultiArray:t];
-        values[@"rope_cos"]  = [MLFeatureValue featureValueWithMultiArray:cos];
-        values[@"rope_sin"]  = [MLFeatureValue featureValueWithMultiArray:sin];
-
-        id<MLFeatureProvider> result = nil;
-        for (NSUInteger i = 0; i < f->stages.count; ++i) {
-            MLModel* stage = f->stages[i];
-            NSMutableDictionary<NSString*, MLFeatureValue*>* feed = [NSMutableDictionary dictionary];
-            for (NSString* name in stage.modelDescription.inputDescriptionsByName) {
-                MLFeatureValue* value = values[name];
-                if (value == nil) {
-                    *error = std::string("chunk ") + std::to_string(i + 1) + " input is unavailable: " + name.UTF8String;
-                    return false;
-                }
-                feed[name] = value;
-            }
-            NSError* ns_error                     = nil;
-            MLDictionaryFeatureProvider* provider = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feed error:&ns_error];
-            result                                = provider ? [stage predictionFromFeatures:provider error:&ns_error] : nil;
-            if (result == nil) {
-                *error = "chunk " + std::to_string(i + 1) + ": " +
-                         (ns_error ? ns_error.localizedDescription.UTF8String : "prediction failed");
+        if (model->computes_prefix) {
+            // A run's first step computes the prefix and hides a one-token cached placeholder from the target;
+            // later steps hide a one-token new-prefix placeholder instead.
+            const int64_t context_dim = kHeads * kHeadDim;
+            const std::vector<float> zero_context(new_prefix ? 0 : context_dim, 0.f);
+            const std::vector<float> zero_ref(qwen_coreml::kChannels, 0.f), one(kRopePairs, 1.f), zero(kRopePairs, 0.f);
+            const int32_t zero_index = 0;
+            const uint16_t open = 0, hidden = 0xFB53;  // 0 and -60000 as IEEE half
+            const QwenImageCoreMLPrefixInputs placeholder{zero_context.data(), 1, context_dim, zero_ref.data(), 1,
+                                                          &zero_index, &open, one.data(), zero.data(), 1};
+            const QwenImageCoreMLPrefixInputs& in = new_prefix ? *new_prefix : placeholder;
+            const int64_t p = in.prefix_length, cached = new_prefix ? 1 : prefix_length;
+            std::vector<uint16_t> bias(cached + p, new_prefix ? open : hidden);
+            std::fill(bias.begin(), bias.begin() + cached, new_prefix ? hidden : open);
+            if (!put(@"context", copy_array(in.context, sizeof(float), MLMultiArrayDataTypeFloat32,
+                                            @[ @1, @(in.text_tokens), @(in.context_dim) ], error)) ||
+                !put(@"ref_tokens", copy_array(in.ref_tokens, sizeof(float), MLMultiArrayDataTypeFloat32,
+                                               @[ @1, @(in.ref_count), @(qwen_coreml::kChannels) ], error)) ||
+                !put(@"prefix_index", copy_array(in.index, sizeof(int32_t), MLMultiArrayDataTypeInt32, @[ @(p) ], error)) ||
+                !put(@"prefix_mask", copy_array(in.mask, sizeof(uint16_t), MLMultiArrayDataTypeFloat16, @[ @1, @1, @(p), @(p) ], error)) ||
+                !put(@"prefix_rope_cos", f32_array(in.rope_cos, @[ @1, @1, @(p), @(kRopePairs) ], error)) ||
+                !put(@"prefix_rope_sin", f32_array(in.rope_sin, @[ @1, @1, @(p), @(kRopePairs) ], error)) ||
+                !put(@"key_bias", copy_array(bias.data(), sizeof(uint16_t), MLMultiArrayDataTypeFloat16,
+                                             @[ @1, @1, @1, @(bias.size()) ], error)))
                 return false;
-            }
-            for (NSString* name in result.featureNames)
-                values[name] = [result featureValueForName:name];
         }
-        MLMultiArray* array = [result featureValueForName:@"output"].multiArrayValue;
+        if (new_prefix != nullptr) {
+            const std::vector<uint16_t> zeros(kHeads * kHeadDim, 0);
+            MLMultiArray* k = copy_array(zeros.data(), sizeof(uint16_t), MLMultiArrayDataTypeFloat16, @[ @1, @(kHeads), @1, @(kHeadDim) ], error);
+            MLMultiArray* v = copy_array(zeros.data(), sizeof(uint16_t), MLMultiArrayDataTypeFloat16, @[ @1, @1, @(kHeads), @(kHeadDim) ], error);
+            for (int layer = 0; layer < model->layers; ++layer) {
+                if (!put([NSString stringWithFormat:@"prefix_k_%d", layer], k) ||
+                    !put([NSString stringWithFormat:@"prefix_v_%d", layer], v))
+                    return false;
+            }
+        } else {
+            [values addEntriesFromDictionary:prefix->second.values];
+        }
+
+        if (!qwen_coreml::run_stages(f->stages, values, "step", error))
+            return false;
+        MLMultiArray* array = values[@"output"].multiArrayValue;
         if (array == nil || !qwen_coreml::output_shape_ok(array, latent_h, latent_w) ||
             !sd_coreml::copy_output(array, qwen_coreml::kChannels * tokens, output, qwen_coreml::kTag)) {
             *error = "Core ML output must be [1, 64, " + std::to_string(latent_h) + ", " + std::to_string(latent_w) +
                      "] or [1, 64, " + std::to_string(tokens) + "]";
             return false;
         }
+        if (new_prefix != nullptr) {
+            NSMutableDictionary<NSString*, MLFeatureValue*>* kv = [NSMutableDictionary dictionary];
+            for (int layer = 0; layer < model->layers; ++layer) {
+                for (NSString* kind in @[ @"k", @"v" ]) {
+                    MLFeatureValue* value = values[[NSString stringWithFormat:@"new_%@_%d", kind, layer]];
+                    if (value == nil) {
+                        *error = "the step returned no new prefix for layer " + std::to_string(layer);
+                        return false;
+                    }
+                    kv[[NSString stringWithFormat:@"prefix_%@_%d", kind, layer]] = value;
+                }
+            }
+            model->prefixes[prefix_key] = {prefix_length, kv};
+        }
         return true;
     }
+}
+
+bool qwen_image_coreml_computes_prefix(const QwenImageCoreMLModel* model) {
+    return model != nullptr && model->computes_prefix;
 }

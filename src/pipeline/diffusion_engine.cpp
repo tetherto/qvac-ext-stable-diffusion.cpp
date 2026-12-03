@@ -1447,8 +1447,10 @@ bool StableDiffusionGGML::validate_and_load_runners() {
     }
     auto coreml_flux_model = std::dynamic_pointer_cast<FluxCoreMLRunner>(diffusion_model);
     auto coreml_unet_model = std::dynamic_pointer_cast<CoreMLUNetRunner>(diffusion_model);
+    auto coreml_qwen_model = std::dynamic_pointer_cast<QwenImage21CoreMLRunner>(diffusion_model);
     if ((coreml_flux_model && coreml_flux_model->is_coreml_requested()) ||
-        (coreml_unet_model && coreml_unet_model->is_coreml_requested())) {
+        (coreml_unet_model && coreml_unet_model->is_coreml_requested()) ||
+        (coreml_qwen_model && coreml_qwen_model->computes_prefix())) {
         ignore_tensors.insert("model.diffusion_model.");
     }
     ignore_tensors.insert("model.diffusion_model.__x0__");

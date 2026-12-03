@@ -174,8 +174,46 @@ static void test_coreml_capture() {
     fs::remove_all(root);
 }
 
+// The Core ML prefix function's inputs for text, a 2x2 reference, text, a 2x4 reference, text and the target.
+static void test_coreml_prefix_inputs() {
+    using Runner      = QwenImage21CoreMLRunner;
+    auto slots        = sd::Tensor<int32_t>::from_vector({0, 1, 0, 2, 2, 0});
+    auto layout       = Qwen::QwenImage21Layout::build(6, slots, {{2, 2}, {2, 4}, {4, 4}});
+    const int64_t p   = layout.prefix_length, text = 6, pairs = 2;
+    std::vector<sd::Tensor<float>> refs = {sd::Tensor<float>({2, 2, 64, 1}), sd::Tensor<float>({4, 2, 64, 1})};
+    for (auto& ref : refs) {
+        const int64_t tokens = ref.shape()[0] * ref.shape()[1];
+        for (int64_t c = 0; c < 64; ++c)
+            for (int64_t t = 0; t < tokens; ++t)
+                ref.data()[c * tokens + t] = static_cast<float>(c * 1000 + t);
+    }
+    const int64_t total = static_cast<int64_t>(layout.positions.size());
+    sd::Tensor<float> pe({4 * pairs * total});
+    for (int64_t i = 0; i < pe.numel(); ++i)
+        pe.data()[i] = static_cast<float>(i);
+    Runner::PrefixBuffers b;
+    require(p == 15 && Runner::build_prefix_buffers(layout, text, refs, pe, pairs, b), "prefix inputs");
+    const std::vector<int32_t> index = {0, 6, 7, 8, 9, 2, 10, 11, 12, 13, 14, 15, 16, 17, 5};
+    require(b.index == index, "prefix rows: text from the context, references after it");
+    require(b.ref_count == 12 && b.ref_tokens[5 * 64 + 3] == 3001.f && b.ref_tokens[0] == 0.f,
+            "reference tokens in token-major order");
+    auto open = [&](int64_t q, int64_t k) { return b.mask[q * p + k] == 0; };
+    require(open(0, 0) && !open(0, 1), "text attends causally");
+    require(open(1, 4) && !open(1, 5) && open(2, 1), "a reference attends to its whole segment");
+    require(open(5, 0) && open(5, 5) && !open(5, 6), "later text attends to earlier segments");
+    require(open(14, 14) && open(14, 0), "the last text token attends to the whole prefix");
+    require(b.cos.size() == static_cast<size_t>(p * pairs) && b.cos[1] == 4.f && b.sin[1] == 6.f, "prefix RoPE");
+    std::vector<sd::Tensor<float>> no_refs;
+    auto plain = Qwen::QwenImage21Layout::build(3, {}, {{4, 4}});
+    require(Runner::build_prefix_buffers(plain, 3, no_refs, pe, pairs, b) && b.ref_count == 1 &&
+                (b.index == std::vector<int32_t>{0, 1, 2}),
+            "text-to-image prefix");
+    require(!Runner::build_prefix_buffers(layout, text, no_refs, pe, pairs, b), "missing references fail");
+}
+
 int main() {
     test_attention_head_size();
+    test_coreml_prefix_inputs();
     test_first_frame_upsampling();
     test_coreml_prefix_copy();
     test_coreml_capture();

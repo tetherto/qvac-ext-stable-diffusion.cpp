@@ -528,6 +528,78 @@ void test_qwen(const std::string& dir) {
     }
 }
 
+// A model that also takes a new prefix: the first step computes it (the cached prefix is a hidden placeholder) and
+// stores the returned K/V under the key; later steps attend to them (the new prefix is a hidden placeholder).
+void test_qwen_joint(const std::string& dir) {
+    constexpr int64_t kChannels = 64, kHeads = 32, kHeadDim = 128, kPairs = 64, kContext = kHeads * kHeadDim;
+    constexpr int64_t h = 2, w = 2, tokens = h * w, text = 2, p = 3;
+    std::string error;
+    QwenImageCoreMLModel* legacy = qwen_image_coreml_open((dir + "/qwen").c_str(), &error);
+    QwenImageCoreMLModel* model  = qwen_image_coreml_open((dir + "/qwen_joint").c_str(), &error);
+    CHECK(model != nullptr && legacy != nullptr);
+    if (model == nullptr || legacy == nullptr) {
+        fprintf(stderr, "  qwen_joint: %s\n", error.c_str());
+        qwen_image_coreml_close(model);
+        qwen_image_coreml_close(legacy);
+        return;
+    }
+    CHECK(qwen_image_coreml_computes_prefix(model) && !qwen_image_coreml_computes_prefix(legacy));
+    auto latent = ramp(kChannels * tokens, 1.0f, -0.5f);
+    auto cos    = ramp(tokens * kPairs, 0.5f, 0.0f);
+    auto sin    = ramp(tokens * kPairs, 0.25f, 0.1f);
+    auto context = ramp(text * kContext, 0.01f, 0.0f);
+    std::vector<float> ref(kChannels, 0.25f), prefix_cos(p * kPairs), prefix_sin(p * kPairs, 0.5f);
+    for (size_t i = 0; i < prefix_cos.size(); i++)
+        prefix_cos[i] = static_cast<float>(i % 8) / 64.0f;  // exact in half precision
+    const std::vector<int32_t> index = {0, 1, 2};
+    const std::vector<uint16_t> mask(p * p, 0);
+    QwenImageCoreMLPrefixInputs in;
+    in.context       = context.data();
+    in.text_tokens   = text;
+    in.context_dim   = kContext;
+    in.ref_tokens    = ref.data();
+    in.ref_count     = 1;
+    in.index         = index.data();
+    in.mask          = mask.data();
+    in.rope_cos      = prefix_cos.data();
+    in.rope_sin      = prefix_sin.data();
+    in.prefix_length = p;
+    const float timestep = 500.0f;
+    auto sum = [](const std::vector<float>& v) {
+        double s = 0;
+        for (float x : v)
+            s += x;
+        return s;
+    };
+    const double target = 0.001 * timestep + 0.01 * sum(cos) - 0.01 * sum(sin) + 1e-7 * -60000.0;
+    auto check_output = [&](const std::vector<float>& out, double c, const char* what) {
+        float err = 0.0f;
+        for (size_t i = 0; i < out.size(); i++) {
+            const float e = std::fabs(out[i] - (0.5f * latent[i] + (float)c));
+            err           = std::isnan(e) ? INFINITY : std::max(err, e);
+        }
+        printf("  qwen_joint, %s: max abs error %.2e\n", what, err);
+        return err < 5e-3f;
+    };
+    std::vector<float> out(latent.size(), NAN);
+    CHECK(qwen_image_coreml_predict(model, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error, &in));
+    const double first = target + 0.001 * sum(context) + 0.002 * sum(ref) + 0.0001 * 3 + 0.01 * sum(prefix_cos) - 0.01 * sum(prefix_sin);
+    CHECK(check_output(out, first, "computing the prefix"));
+    CHECK(qwen_image_coreml_has_prefix(model, "p", p));
+
+    // The stored prefix is the returned K/V: prefix_cos repeated, summed once per head and twice per row.
+    out.assign(latent.size(), NAN);
+    CHECK(qwen_image_coreml_predict(model, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error));
+    const double kv = 2.0 * kHeads * sum(prefix_cos);
+    CHECK(check_output(out, target + 0.001 * kv + 0.002 * kv + 0.01 * kPairs, "on the stored prefix"));
+
+    CHECK(!qwen_image_coreml_predict(model, "q", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error));
+    CHECK(!qwen_image_coreml_predict(legacy, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error, &in));
+    CHECK(error.find("takes the prefix K/V from GGML") != std::string::npos);
+    qwen_image_coreml_close(model);
+    qwen_image_coreml_close(legacy);
+}
+
 // ---- pipeline tests with the real SDXS artifacts ----
 
 // A one-tensor LoRA for an SD 1.x UNet layer (SDXS keeps the SD 1.x names), in safetensors format.
@@ -657,6 +729,7 @@ int main(int argc, char** argv) {
         {"tae", [&] { test_tae(dir); }},
         {"flux", [&] { test_flux(dir); }},
         {"qwen image 2.1", [&] { test_qwen(dir); }},
+        {"qwen image 2.1 prefix", [&] { test_qwen_joint(dir); }},
     };
     for (auto& [name, fn] : tests) {
         printf("%s\n", name);

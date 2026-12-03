@@ -497,34 +497,47 @@ namespace Qwen {
         // Called after a step has stored (or replaced) the prefix K/V under cache.name.
         virtual void prefix_cache_stored(const QwenImage21PrefixCache& /*cache*/) {}
 
-        sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
+        // Checks the inputs and builds their token layout; refs is set to the reference latents the model uses.
+        bool prepare_layout(const DiffusionParams& inputs, QwenImage21Layout& layout, const std::vector<sd::Tensor<float>>*& refs) {
+            static const std::vector<sd::Tensor<float>> empty_refs;
             const auto& x       = tensor_or_empty(inputs.x);
             const auto& context = tensor_or_empty(inputs.context);
             if (x.empty() || context.empty() || context.dim() < 2 || context.shape()[0] != config.context_dim ||
                 tensor_or_empty(inputs.timesteps).numel() != 1 ||
                 x.dim() != 4 || x.shape()[3] != 1 || x.shape()[2] != config.in_channels) {
                 LOG_ERROR("Qwen Image 2.1 requires an image latent and text conditioning with batch size 1");
-                return {};
+                return false;
             }
-            static const std::vector<sd::Tensor<float>> empty_refs;
-            const auto& refs = inputs.ref_latents && inputs.ref_image_params.pass_to_dit ? *inputs.ref_latents : empty_refs;
+            refs = inputs.ref_latents && inputs.ref_image_params.pass_to_dit ? inputs.ref_latents : &empty_refs;
             std::vector<std::pair<int64_t, int64_t>> shapes;
-            for (const auto& ref : refs) {
+            for (const auto& ref : *refs) {
                 if (ref.dim() != 4 || ref.shape()[2] != config.in_channels || ref.shape()[3] != 1) {
                     LOG_ERROR("Qwen Image 2.1: invalid reference latent shape");
-                    return {};
+                    return false;
                 }
                 shapes.emplace_back(ref.shape()[1], ref.shape()[0]);
             }
             shapes.emplace_back(x.shape()[1], x.shape()[0]);
             const auto* extra = std::get_if<QwenImage21DiffusionExtra>(&inputs.extra);
-            QwenImage21Layout layout;
             try {
                 layout = QwenImage21Layout::build(context.shape()[1], tensor_or_empty(extra ? extra->image_slots : nullptr), shapes);
             } catch (const std::exception& error) {
                 LOG_ERROR("%s", error.what());
+                return false;
+            }
+            return true;
+        }
+
+        sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
+            QwenImage21Layout layout;
+            const std::vector<sd::Tensor<float>>* ref_list = nullptr;
+            if (!prepare_layout(inputs, layout, ref_list)) {
                 return {};
             }
+            const auto& x       = *inputs.x;
+            const auto& context = *inputs.context;
+            const auto& refs    = *ref_list;
+            const auto* extra   = std::get_if<QwenImage21DiffusionExtra>(&inputs.extra);
             if (!runner_started()) {
                 prefix_cache_disabled = false;
                 prefix_cache_auto_f32 = false;

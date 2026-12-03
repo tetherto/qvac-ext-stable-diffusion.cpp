@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_COREML_RUNNER_HPP__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_COREML_RUNNER_HPP__
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -17,11 +19,14 @@
 #include "qwen_image_coreml.h"
 #endif
 
-// Qwen-Image-2.1 whose steps after the first run on Core ML (coreml_diffusion_path).
-// The first step of each sampling run computes the prefix (prompt and reference images) with GGML and caches its
-// K/V; those are copied to the Core ML model once, and every later step only runs the target image's tokens.
-// Sizes and prefix lengths the Core ML model was not exported for, prefix caches in other types than F16 and F32,
-// and runs without a prefix cache use GGML throughout. The copies are released when sampling ends.
+// Qwen-Image-2.1 on Core ML (coreml_diffusion_path).
+// Every step attends to the prefix (prompt and reference images), whose K/V do not depend on the step. An export
+// that takes the prefix computes them on Core ML in the first step of each sampling run and runs every step; GGML then
+// does not load the denoiser, and sizes or prefix lengths outside the export fail.
+// An export without the prefix inputs (--no-prefix) has GGML compute the first step of each run and cache its K/V, which
+// are copied to Core ML once; the later steps run there. Sizes and prefix lengths the export does not take, prefix
+// caches in other types than F16 and F32, and runs without a prefix cache use GGML throughout.
+// The prefix K/V on Core ML are released when sampling ends.
 // SDCPP_QWEN21_CAPTURE_DIR writes the first cached-prefix GGML step (inputs, prefix and output) to that new
 // folder for script/coreml/export_qwen_image_21_coreml.py to check against.
 struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
@@ -30,7 +35,17 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
         std::vector<char> bytes;
     };
 
+    // The prefix of one sampling run as the Core ML step takes it.
+    struct PrefixBuffers {
+        std::vector<float> ref_tokens;  // [ref_count, 64]
+        int64_t ref_count = 0;
+        std::vector<int32_t> index;  // [P]: row in the context, or text_tokens + row in ref_tokens
+        std::vector<uint16_t> mask;  // [P, P] additive, IEEE half
+        std::vector<float> cos, sin;  // [P, 64]
+    };
+
     bool coreml_requested = false;
+    bool coreml_computes_prefix = false;
     std::string coreml_path;
 #ifdef SD_USE_COREML
     QwenImageCoreMLModel* coreml = nullptr;
@@ -60,8 +75,10 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
             qwen_image_coreml_close(coreml);
             coreml = nullptr;
         } else {
-            LOG_INFO("Using Core ML Qwen-Image-2.1 denoiser: %s (opened in %.2f s)", coreml_model_path,
-                     (ggml_time_ms() - start_ms) / 1000.0);
+            coreml_computes_prefix = qwen_image_coreml_computes_prefix(coreml);
+            LOG_INFO("Using Core ML Qwen-Image-2.1 denoiser: %s (opened in %.2f s)%s", coreml_model_path,
+                     (ggml_time_ms() - start_ms) / 1000.0,
+                     coreml_computes_prefix ? "; GGML does not load the denoiser" : "");
         }
 #else
         LOG_ERROR("coreml_diffusion_path requires a build with SD_COREML=ON");
@@ -81,6 +98,67 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
 #else
         return false;
 #endif
+    }
+
+    // Whether Core ML runs every step, so the GGML denoiser weights are not needed.
+    bool computes_prefix() const { return coreml_computes_prefix; }
+
+    void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, const std::string& prefix) override {
+        if (!coreml_computes_prefix)
+            Qwen::QwenImage21Runner::get_param_tensors(tensors, prefix);
+    }
+
+    // Builds the Core ML prefix inputs for layout: the reference latents' tokens, each prefix token's row, the
+    // attention mask (text attends causally within its segment, images to their whole segment, every token to all
+    // earlier segments) and the prefix tokens' RoPE from pe, the whole sequence's [[cos, -sin], [sin, cos]].
+    static bool build_prefix_buffers(const Qwen::QwenImage21Layout& layout,
+                                     int64_t text_tokens,
+                                     const std::vector<sd::Tensor<float>>& refs,
+                                     const sd::Tensor<float>& pe,
+                                     int64_t pairs,
+                                     PrefixBuffers& out) {
+        const int64_t p = layout.prefix_length;
+        if (p <= 0 || pe.numel() < 4 * p * pairs)
+            return false;
+        std::vector<int64_t> offsets;
+        int64_t count = 0;
+        for (const auto& ref : refs) {
+            offsets.push_back(count);
+            count += ref.shape()[0] * ref.shape()[1];
+        }
+        out.ref_count = std::max<int64_t>(count, 1);
+        out.ref_tokens.assign(out.ref_count * 64, 0.f);
+        for (size_t r = 0; r < refs.size(); ++r) {
+            const int64_t tokens = refs[r].shape()[0] * refs[r].shape()[1];
+            const float* data    = refs[r].data();
+            for (int64_t c = 0; c < 64; ++c) {
+                for (int64_t t = 0; t < tokens; ++t)
+                    out.ref_tokens[(offsets[r] + t) * 64 + c] = data[c * tokens + t];
+            }
+        }
+        out.index.clear();
+        const uint16_t blocked = ggml_fp32_to_fp16(-60000.f);
+        out.mask.assign(p * p, blocked);
+        for (const auto& segment : layout.segments) {
+            if (segment.start >= p)
+                continue;
+            if (segment.end > p)
+                return false;
+            const bool text = segment.image_index < 0;
+            if (!text && segment.image_index >= static_cast<int>(refs.size()))
+                return false;
+            for (int64_t q = segment.start; q < segment.end; ++q) {
+                const int64_t j = q - segment.start;
+                out.index.push_back(static_cast<int32_t>(text ? segment.context_start + j
+                                                              : text_tokens + offsets[segment.image_index] + j));
+                for (int64_t k = 0; k < (text ? q + 1 : segment.end); ++k)
+                    out.mask[q * p + k] = 0;
+            }
+        }
+        if (static_cast<int64_t>(out.index.size()) != p)
+            return false;
+        split_rope(pe, p, pairs, out.cos, out.sin);
+        return true;
     }
 
     static bool prefix_type_supported(ggml_type type) { return type == GGML_TYPE_F16 || type == GGML_TYPE_F32; }
@@ -172,12 +250,13 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
     }
 
     void capture(const std::filesystem::path& dir,
-                 const sd::Tensor<float>& x,
+                 const DiffusionParams& inputs,
                  float timestep,
                  const Qwen::QwenImage21PrefixCache& cache,
                  const std::vector<float>& cos,
                  const std::vector<float>& sin,
                  const sd::Tensor<float>& output) {
+        const auto& x = *inputs.x;
         std::vector<CaptureFile> files;
         files.push_back(capture_file("latent.f32", x.data(), x.numel() * sizeof(float)));
         files.push_back(capture_file("timestep.f32", &timestep, sizeof(float)));
@@ -193,10 +272,29 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
                       ggml_type_name(cache.type));
             return;
         }
+        // The Core ML prefix inputs, for checking an export's prefix against GGML's.
+        Qwen::QwenImage21Layout layout;
+        const std::vector<sd::Tensor<float>>* refs = nullptr;
+        PrefixBuffers prefix;
+        if (!prepare_layout(inputs, layout, refs) ||
+            !build_prefix_buffers(layout, inputs.context->shape()[1], *refs, rope_pe(layout, false), config.head_dim / 2,
+                                  prefix)) {
+            LOG_ERROR("Qwen-Image-2.1: could not build the prefix inputs; nothing captured");
+            return;
+        }
+        const auto& context = *inputs.context;
+        files.push_back(capture_file("context.f32", context.data(), context.numel() * sizeof(float)));
+        files.push_back(capture_file("ref_tokens.f32", prefix.ref_tokens.data(), prefix.ref_tokens.size() * sizeof(float)));
+        files.push_back(capture_file("prefix_index.i32", prefix.index.data(), prefix.index.size() * sizeof(int32_t)));
+        files.push_back(capture_file("prefix_mask.f16", prefix.mask.data(), prefix.mask.size() * sizeof(uint16_t)));
+        files.push_back(capture_file("prefix_rope_cos.f32", prefix.cos.data(), prefix.cos.size() * sizeof(float)));
+        files.push_back(capture_file("prefix_rope_sin.f32", prefix.sin.data(), prefix.sin.size() * sizeof(float)));
         const std::string manifest = "{\"latent\": [1, " + std::to_string(x.shape()[2]) + ", " +
                                      std::to_string(x.shape()[1]) + ", " + std::to_string(x.shape()[0]) +
                                      "], \"prefix_length\": " + std::to_string(cache.prefix_length) +
-                                     ", \"layers\": " + std::to_string(config.num_layers) + "}\n";
+                                     ", \"layers\": " + std::to_string(config.num_layers) +
+                                     ", \"text_tokens\": " + std::to_string(context.shape()[1]) +
+                                     ", \"ref_count\": " + std::to_string(prefix.ref_count) + "}\n";
         std::string error;
         if (!write_capture(dir, files, manifest, &error)) {
             LOG_ERROR("Qwen-Image-2.1 capture failed: %s", error.c_str());
@@ -294,11 +392,82 @@ struct QwenImage21CoreMLRunner : public Qwen::QwenImage21Runner {
     };
     std::unique_ptr<PendingCapture> pending;
 
+    // Every step on Core ML: a run's first step also computes the prefix K/V, which later steps attend to.
+    sd::Tensor<float> compute_on_coreml(const DiffusionParams& inputs) {
+#ifdef SD_USE_COREML
+        Qwen::QwenImage21Layout layout;
+        const std::vector<sd::Tensor<float>>* refs = nullptr;
+        if (!prepare_layout(inputs, layout, refs))
+            return {};
+        const auto& x       = *inputs.x;
+        const auto& context = *inputs.context;
+        const int64_t w = x.shape()[0], h = x.shape()[1], pairs = config.head_dim / 2;
+        if (measure_mode_enabled())
+            return sd::Tensor<float>(x.shape());
+        if (!qwen_image_coreml_supports(coreml, h, w, layout.prefix_length)) {
+            LOG_ERROR("Core ML Qwen-Image-2.1 was not exported for a %" PRId64 "x%" PRId64 " image with a %" PRId64
+                      "-token prompt and references",
+                      w * 16, h * 16, layout.prefix_length);
+            return {};
+        }
+        const auto* extra = std::get_if<QwenImage21DiffusionExtra>(&inputs.extra);
+        const bool reuse  = prefix_cache_enabled && extra != nullptr && extra->prefix_id != 0;
+        const std::string key = "qwen_image_2_1.prefix." + (reuse ? std::to_string(extra->prefix_id) : std::string("uncached")) +
+                                ".circular." + std::to_string(circular_x_enabled) + std::to_string(circular_y_enabled);
+        std::string error;
+        PrefixBuffers prefix;
+        QwenImageCoreMLPrefixInputs in;
+        const bool compute_prefix = !reuse || !qwen_image_coreml_has_prefix(coreml, key, layout.prefix_length);
+        if (compute_prefix) {
+            if (!build_prefix_buffers(layout, context.shape()[1], *refs, rope_pe(layout, false), pairs, prefix)) {
+                LOG_ERROR("Core ML Qwen-Image-2.1: invalid prefix layout");
+                return {};
+            }
+            in.context       = context.data();
+            in.text_tokens   = context.shape()[1];
+            in.context_dim   = context.shape()[0];
+            in.ref_tokens    = prefix.ref_tokens.data();
+            in.ref_count     = prefix.ref_count;
+            in.index         = prefix.index.data();
+            in.mask          = prefix.mask.data();
+            in.rope_cos      = prefix.cos.data();
+            in.rope_sin      = prefix.sin.data();
+            in.prefix_length = layout.prefix_length;
+        }
+        std::vector<float> cos, sin;
+        split_rope(rope_pe(layout, true), w * h, pairs, cos, sin);
+        sd::Tensor<float> output(x.shape());
+        const int64_t start_ms = ggml_time_ms();
+        const bool ok = qwen_image_coreml_predict(coreml, key, x.data(), h, w, inputs.timesteps->data()[0], cos.data(),
+                                                  sin.data(), output.data(), &error, compute_prefix ? &in : nullptr);
+        if (!reuse)
+            qwen_image_coreml_drop_prefix(coreml, key);
+        if (!ok) {
+            LOG_ERROR("Core ML Qwen-Image-2.1 prediction failed: %s", error.c_str());
+            return {};
+        }
+        for (int64_t i = 0; i < output.numel(); ++i) {
+            if (!std::isfinite(output.data()[i])) {
+                LOG_ERROR("Core ML Qwen-Image-2.1 returned a non-finite value");
+                return {};
+            }
+        }
+        LOG_DEBUG("Core ML Qwen-Image-2.1 step took %lld ms%s", static_cast<long long>(ggml_time_ms() - start_ms),
+                  compute_prefix ? ", computing the prefix" : "");
+        return output;
+#else
+        (void)inputs;
+        return {};
+#endif
+    }
+
     sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
+        if (coreml_computes_prefix)
+            return compute_on_coreml(inputs);
         auto output = Qwen::QwenImage21Runner::compute(n_threads, inputs);
         if (pending) {
             if (!output.empty())
-                capture(std::getenv("SDCPP_QWEN21_CAPTURE_DIR"), *inputs.x, pending->timestep, pending->cache,
+                capture(std::getenv("SDCPP_QWEN21_CAPTURE_DIR"), inputs, pending->timestep, pending->cache,
                         pending->cos, pending->sin, output);
             pending.reset();
         }
