@@ -6,9 +6,10 @@ file(COPY "${FRONTEND_SOURCE_DIR}/" DESTINATION "${FRONTEND_BUILD_DIR}"
     PATTERN "node_modules" EXCLUDE)
 
 get_filename_component(frontend_build_parent "${FRONTEND_BUILD_DIR}" DIRECTORY)
+# The bundled frontend checkout can use CRLF on Windows.
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${frontend_build_parent}"
-        "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_LIST_DIR}/frontend-video-cache-default.patch"
+        "${GIT_EXECUTABLE}" apply --ignore-space-change "${CMAKE_CURRENT_LIST_DIR}/frontend-video-cache-default.patch"
     WORKING_DIRECTORY "${FRONTEND_BUILD_DIR}"
     RESULT_VARIABLE patch_result)
 if(NOT patch_result EQUAL 0)
