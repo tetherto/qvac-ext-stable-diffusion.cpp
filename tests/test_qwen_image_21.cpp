@@ -1,7 +1,13 @@
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include "core/ggml_extend_backend.h"
 #include "model/diffusion/qwen_image_2_1.h"
+#include "model/diffusion/qwen_image_2_1_coreml_runner.hpp"
 #include "model/vae/wan_vae.hpp"
 #include "runtime/denoiser.hpp"
 
@@ -92,9 +98,87 @@ static void test_first_frame_upsampling() {
     ggml_free(ctx);
 }
 
+// The prefix copy for the Core ML denoiser checks the destination's capacity and the cache type.
+static void test_coreml_prefix_copy() {
+    constexpr int64_t hidden = 8, prefix = 3, n = hidden * prefix;
+    ggml_backend_t backend = sd_backend_cpu_init();
+    require(backend != nullptr, "CPU backend");
+    ggml_context* ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor* f32  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, prefix);
+    ggml_tensor* f16  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, hidden, prefix);
+    ggml_tensor* q8   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 32, prefix);
+    ggml_tensor* wide = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * hidden, prefix);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    require(buffer != nullptr, "prefix tensors");
+    std::vector<float> values(n);
+    for (int64_t i = 0; i < n; ++i)
+        values[i] = 0.25f * static_cast<float>(i);
+    ggml_backend_tensor_set(f32, values.data(), 0, n * sizeof(float));
+    std::vector<ggml_fp16_t> half(n);
+    ggml_fp32_to_fp16_row(values.data(), half.data(), n);
+    ggml_backend_tensor_set(f16, half.data(), 0, n * sizeof(uint16_t));
+
+    std::vector<uint16_t> dst(n + 1, 0);
+    using Runner = QwenImage21CoreMLRunner;
+    require(Runner::read_prefix(f32, hidden, prefix, dst.data(), n), "F32 prefix copy");
+    require(std::memcmp(dst.data(), half.data(), n * sizeof(uint16_t)) == 0, "F32 prefix converts to half");
+    std::fill(dst.begin(), dst.end(), 0);
+    require(Runner::read_prefix(f16, hidden, prefix, dst.data(), n), "F16 prefix copy");
+    require(std::memcmp(dst.data(), half.data(), n * sizeof(uint16_t)) == 0 && dst[n] == 0, "F16 prefix copied as is");
+    // A smaller or larger destination, a tensor wider than the model, and a quantized cache are all refused.
+    require(!Runner::read_prefix(f16, hidden, prefix, dst.data(), n - 1), "short destination");
+    require(!Runner::read_prefix(f16, hidden, prefix, dst.data(), n + 1), "long destination");
+    require(!Runner::read_prefix(wide, hidden, prefix, dst.data(), n), "wider prefix");
+    require(!Runner::read_prefix(q8, 32, prefix, dst.data(), 32 * prefix), "quantized prefix");
+    require(!Runner::read_prefix(nullptr, hidden, prefix, dst.data(), n), "missing prefix");
+    require(Runner::prefix_type_supported(GGML_TYPE_F16) && Runner::prefix_type_supported(GGML_TYPE_F32) &&
+                !Runner::prefix_type_supported(GGML_TYPE_Q8_0),
+            "copyable prefix types");
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
+// SDCPP_QWEN21_CAPTURE_DIR writes a new folder, checks every write and writes the manifest last.
+static void test_coreml_capture() {
+    namespace fs   = std::filesystem;
+    using Runner   = QwenImage21CoreMLRunner;
+    const fs::path root = fs::temp_directory_path() / ("sd-qwen21-capture-test-" + std::to_string(std::rand()));
+    fs::remove_all(root);
+    const std::vector<Runner::CaptureFile> files = {Runner::capture_file("a.f32", "abcd", 4)};
+    std::string error;
+
+    require(Runner::write_capture(root / "ok", files, "{}", &error), "capture into a new folder");
+    require(fs::file_size(root / "ok" / "a.f32") == 4 && fs::exists(root / "ok" / "manifest.json"), "capture files");
+    require(!Runner::write_capture(root / "ok", files, "{}", &error), "an existing folder is refused");
+    require(error.find("already exists") != std::string::npos, "existing folder error");
+
+    std::ofstream(root / "file") << "x";
+    require(!Runner::write_capture(root / "file" / "sub", files, "{}", &error), "uncreatable folder");
+
+    const std::vector<Runner::CaptureFile> unwritable = {Runner::capture_file("missing/a.f32", "abcd", 4)};
+    require(!Runner::write_capture(root / "failed", unwritable, "{}", &error), "failed write");
+    require(error.find("could not write") != std::string::npos, "failed write error");
+    require(!fs::exists(root / "failed" / "manifest.json"), "no manifest after a failed write");
+
+    std::vector<Runner::CaptureFile> prefix_files;
+    auto read = [](int layer, bool is_v, uint16_t* dst, size_t count) {
+        std::fill(dst, dst + count, static_cast<uint16_t>(layer));
+        return !(layer == 1 && is_v);
+    };
+    require(!Runner::append_prefix_files(2, 4, read, prefix_files), "an unreadable prefix fails the capture");
+    prefix_files.clear();
+    require(Runner::append_prefix_files(1, 4, read, prefix_files) && prefix_files.size() == 2 &&
+                prefix_files[1].name == "prefix_v_0.f16" && prefix_files[1].bytes.size() == 8,
+            "prefix files");
+    fs::remove_all(root);
+}
+
 int main() {
     test_attention_head_size();
     test_first_frame_upsampling();
+    test_coreml_prefix_copy();
+    test_coreml_capture();
     auto text = Qwen::QwenImage21Layout::build(3, {}, {{4, 4}});
     require(text.prefix_length == 3 && text.positions.size() == 19, "text and target token layout");
     auto slots = sd::Tensor<int32_t>::from_vector({0, 1, 0, 2, 2, 0});

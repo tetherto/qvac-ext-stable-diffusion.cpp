@@ -1,6 +1,6 @@
 #include "model/diffusion/coreml_unet_runner.h"
 #include "model/diffusion/flux_coreml_runner.h"
-#include "model/diffusion/qwen_image_2_1_coreml_runner.h"
+#include "model/diffusion/qwen_image_2_1_coreml_runner.hpp"
 #include "diffusion_engine.h"
 
 #include <algorithm>

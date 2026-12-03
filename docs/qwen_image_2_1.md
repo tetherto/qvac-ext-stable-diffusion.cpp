@@ -105,10 +105,17 @@ done
 ```
 
 Pass the folder with `--coreml-diffusion qwen21_dit`. `--size WIDTHxHEIGHT`
-exports one fixed size instead; other sizes then use GGML for every step. LoRAs are rejected. Core ML uses
-CPU and GPU by default; set `SD_COREML_COMPUTE_UNITS` to override this.
+exports one fixed size instead; other sizes then use GGML for every step, as do
+prefixes longer than `--max-prefix` (8192 tokens) and prefix caches in other
+types than F16 and F32 (`qwen_image_2_1_prefix_cache_type`). The weights must
+match the export's 32 layers, hidden size 4096 and 64 latent channels;
+otherwise loading fails. LoRAs are rejected. Core ML uses CPU and GPU by
+default; set `SD_COREML_COMPUTE_UNITS` to override this. The prefix copies are
+released when sampling ends or is cancelled.
 
-To check an export, capture a GGML step and compare the chunks with it:
+To check an export, capture a GGML step into a new folder and compare the
+chunks with it. The capture writes `manifest.json` last, and `verify` rejects
+a folder without it:
 
 ```sh
 SDCPP_QWEN21_CAPTURE_DIR=fixture ./build/bin/sd-cli ... --steps 3

@@ -144,6 +144,9 @@ def build_step(torch, weights, lo, hi, dtype, rescale=1.0):
 
 
 def read_fixture(folder, np):
+    """The step's inputs and, separately, GGML's output. A capture without manifest.json is incomplete."""
+    if not (folder / "manifest.json").is_file():
+        raise SystemExit(f"{folder} has no manifest.json; capture again into a new folder")
     manifest = json.loads((folder / "manifest.json").read_text())
     _, _, h, w = manifest["latent"]
     prefix, layers = manifest["prefix_length"], manifest["layers"]
@@ -154,12 +157,12 @@ def read_fixture(folder, np):
         "timesteps": read("timestep.f32", np.float32).reshape(1),
         "rope_cos": read("rope_cos.f32", np.float32).reshape(1, 1, h * w, HEAD_DIM // 2),
         "rope_sin": read("rope_sin.f32", np.float32).reshape(1, 1, h * w, HEAD_DIM // 2),
-        "output": read("output.f32", np.float32).reshape(1, CHANNELS, h, w),
     }
+    reference = read("output.f32", np.float32).reshape(1, CHANNELS, h, w)
     for i in range(layers):
         fixture[f"prefix_k_{i}"] = read(f"prefix_k_{i}.f16", np.float16).reshape(1, HEADS, prefix, HEAD_DIM)
         fixture[f"prefix_v_{i}"] = read(f"prefix_v_{i}.f16", np.float16).reshape(1, prefix, HEADS, HEAD_DIM)
-    return fixture, h, w, prefix
+    return fixture, reference, h, w, prefix
 
 
 def metrics(actual, reference, np):
@@ -182,8 +185,34 @@ def chunk_outputs(lo, hi):
     return [f"hidden_{hi}", "mod", "temb"] if lo == 0 else [f"hidden_{hi}"]
 
 
+def run_chunks(models, bounds, inputs):
+    """Runs the chunks in order on the step's inputs and returns the last chunk's output."""
+    values = dict(inputs)
+    for k, (model, lo, hi) in enumerate(zip(models, bounds[:-1], bounds[1:]), 1):
+        produced = model.predict({name: values[name] for name in chunk_inputs(lo, hi)})
+        missing = [name for name in chunk_outputs(lo, hi) if name not in produced]
+        if missing:
+            raise SystemExit(f"chunk {k} does not return {', '.join(missing)}")
+        values.update(produced)
+    return values["output"]
+
+
+def judge(actual, reference, max_nrmse, np):
+    """The comparison with GGML's output, and why it fails (None when it passes)."""
+    if actual.size != reference.size:
+        return {"finite": False}, f"Core ML returned {actual.size} values, GGML {reference.size}"
+    result = {"finite": bool(np.isfinite(actual).all()), **metrics(actual, reference, np)}
+    if not result["finite"]:
+        return result, "Core ML output has non-finite values"
+    if not all(math.isfinite(result[key]) for key in ("normalized_rmse", "cosine", "max_abs_error")):
+        return result, "the error metrics are not finite"
+    if result["normalized_rmse"] > max_nrmse:
+        return result, "Core ML output does not match the GGML step"
+    return result, None
+
+
 def check(args, np, torch):
-    fixture, h, w, prefix = read_fixture(args.fixture, np)
+    fixture, reference, h, w, prefix = read_fixture(args.fixture, np)
     dtype = {"fp32": torch.float32, "fp16": torch.float16}[args.dtype]
     print(f"Loading the transformer as {dtype} ({w * 16}x{h * 16}, {prefix} prefix tokens)", flush=True)
     weights = load_weights(args.weights, lambda name: True, torch)
@@ -201,7 +230,7 @@ def check(args, np, torch):
     with torch.inference_mode():
         actual = step(*inputs).numpy()
     result = {"dtype": args.dtype, "rescale": args.rescale, "max_abs_residual": peak["value"],
-              "finite": bool(np.isfinite(actual).all()), **metrics(actual, fixture["output"], np)}
+              "finite": bool(np.isfinite(actual).all()), **metrics(actual, reference, np)}
     print(json.dumps(result, indent=2), flush=True)
 
 
@@ -334,7 +363,7 @@ def verify(args, np):
     """Runs the exported chunks on a captured step and compares them with GGML's output."""
     import coremltools as ct
 
-    fixture, _, _, _ = read_fixture(args.fixture, np)
+    fixture, reference, _, _, _ = read_fixture(args.fixture, np)
     chunks = sorted(args.output.glob("chunk*.mlmodelc"), key=lambda p: int(p.stem[5:]))
     units = {"cpu_gpu": ct.ComputeUnit.CPU_AND_GPU, "cpu_ne": ct.ComputeUnit.CPU_AND_NE,
              "all": ct.ComputeUnit.ALL}[args.compute_units]
@@ -346,23 +375,17 @@ def verify(args, np):
     if len(chunks) != len(bounds) - 1:
         raise SystemExit(f"found {len(chunks)} chunks; --cuts implies {len(bounds) - 1}")
 
-    def run():
-        values = dict(fixture)
-        for model, lo, hi in zip(models, bounds[:-1], bounds[1:]):
-            values.update(model.predict({name: values[name] for name in chunk_inputs(lo, hi)}))
-        return values["output"]
-
-    actual = run()
+    actual = run_chunks(models, bounds, fixture)
     times = []
     for _ in range(args.iterations):
         started = time.perf_counter()
-        run()
+        run_chunks(models, bounds, fixture)
         times.append(time.perf_counter() - started)
-    result = {"compute_units": args.compute_units, "median_seconds": float(np.median(times)),
-              "finite": bool(np.isfinite(actual).all()), **metrics(actual, fixture["output"], np)}
+    comparison, failure = judge(actual, reference, args.max_nrmse, np)
+    result = {"compute_units": args.compute_units, "median_seconds": float(np.median(times)), **comparison}
     print(json.dumps(result, indent=2), flush=True)
-    if result["normalized_rmse"] > args.max_nrmse:
-        raise SystemExit("Core ML output does not match the GGML step")
+    if failure:
+        raise SystemExit(failure)
 
 
 def main():

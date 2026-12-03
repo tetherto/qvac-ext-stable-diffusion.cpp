@@ -1,6 +1,6 @@
 #include "model/diffusion/qwen_image.hpp"
 #include "conditioning/conditioner.hpp"
-#include "model/diffusion/qwen_image_2_1_coreml_runner.h"
+#include "model/diffusion/qwen_image_2_1_coreml_runner.hpp"
 #include "model_definition.h"
 #include "pipeline/model_builders.h"
 
