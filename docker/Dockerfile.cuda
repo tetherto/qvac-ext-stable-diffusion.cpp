@@ -52,14 +52,16 @@ RUN cmake --build ./build --config Release -j$(nproc) && \
     if [ -f ggml/src/ggml-cuda/vendors/cutlass/LICENSE.txt ]; then \
         cp ggml/src/ggml-cuda/vendors/cutlass/LICENSE.txt build/bin/cutlass.txt; \
     fi && \
-    if [ "${GGML_CUDA_H3_FLASH_ATTN}" = "ON" ]; then \
-        for notice in flash-attention.txt cutlass-spark.txt; do \
-            if [ ! -s "build/bin/$notice" ]; then \
-                printf 'Spark FlashAttention build is missing %s\n' "$notice" >&2; \
-                exit 1; \
-            fi; \
-        done; \
-    fi
+    case "$(printf '%s' "${GGML_CUDA_H3_FLASH_ATTN}" | LC_ALL=C tr '[:lower:]' '[:upper:]')" in \
+        ''|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|*-NOTFOUND) ;; \
+        *) \
+            for notice in flash-attention.txt cutlass-spark.txt; do \
+                if [ ! -s "build/bin/$notice" ]; then \
+                    printf 'Spark FlashAttention build is missing %s\n' "$notice" >&2; \
+                    exit 1; \
+                fi; \
+            done ;; \
+    esac
 
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
 
