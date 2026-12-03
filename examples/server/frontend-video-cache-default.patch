@@ -1,0 +1,93 @@
+diff --git a/src/App.vue b/src/App.vue
+index 3a03eb6..a3b34dd 100644
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -148,5 +148,5 @@ const sampleHasExtras = (sample: SampleParams): boolean => sampleHasEta(sample)
+ const hasGuidanceExtras = computed(() => hasFeature("img_cfg") || hasFeature("slg"));
+ const hasConditioning = computed(() => ["clip_skip", "controlnet", "vace"].some(hasFeature));
+-const cacheModes = computed(() => availableCacheModes(generationFeatures.value));
++const cacheModes = computed(() => availableCacheModes(generationFeatures.value, generationMode.value));
+ const recommendedDimensions = computed(() => {
+     const defaults = capabilities.value?.defaults_by_mode?.[selectedModeKey.value] || {};
+@@ -283,4 +283,7 @@ const imageSettingsSummary = computed(() => {
+ const cacheSummary = computed(() => {
+     const mode = form.cache.mode || "disabled";
++    if (mode === "auto") {
++        return "Automatic";
++    }
+     if (mode === "disabled") {
+         return "Disabled";
+@@ -388,5 +391,6 @@ async function refreshCapabilities(): Promise<void> {
+         syncGenerationMode(recipeMode.value);
+         if (initializeForm) {
+-            const defaults = formFromCapabilities(response);
++            const currentMode = generationMode.value === "video" ? "vid_gen" : "img_gen";
++            const defaults = formFromCapabilities({ ...response, current_mode: currentMode });
+             defaults.prompt = form.prompt || defaults.prompt;
+             defaults.negative_prompt = form.negative_prompt || defaults.negative_prompt;
+@@ -1081,8 +1085,8 @@ onBeforeUnmount(() => {
+                         <label>Mode</label>
+                         <select v-model="form.cache.mode">
+-                            <option v-for="mode in cacheModes" :key="mode" :value="mode">{{ mode }}</option>
++                            <option v-for="mode in cacheModes" :key="mode" :value="mode">{{ mode === 'auto' ? 'Automatic' : mode }}</option>
+                         </select>
+                     </div>
+-                    <div v-if="form.cache.mode !== 'disabled'" class="field field--full"><label>Cache Option</label><input v-model="form.cache.option" placeholder="threshold=0.25,start=0.15,end=0.95" /></div>
++                    <div v-if="form.cache.mode !== 'disabled' && form.cache.mode !== 'auto'" class="field field--full"><label>Cache Option</label><input v-model="form.cache.option" placeholder="threshold=0.25,start=0.15,end=0.95" /></div>
+                     <div v-if="usesSCM(form.cache.mode)" class="field"><label>SCM Mask</label><input v-model="form.cache.scm_mask" /></div>
+                     <label v-if="usesSCM(form.cache.mode)" class="checkbox"><input v-model="form.cache.scm_policy_dynamic" type="checkbox" /><span>Dynamic SCM Policy</span></label>
+diff --git a/src/lib/form-capabilities.ts b/src/lib/form-capabilities.ts
+index 4e8d8d0..b423913 100644
+--- a/src/lib/form-capabilities.ts
++++ b/src/lib/form-capabilities.ts
+@@ -68,5 +68,5 @@ export function formFromCapabilities(capabilities: Capabilities): GenerationForm
+     form.vae_tiling_params.rel_size_h = finiteOrFallback(tiling.rel_size_h, 0);
+
+-    form.cache.mode = defaults.cache_mode || "disabled";
++    form.cache.mode = defaults.cache_mode || (currentMode === "vid_gen" ? "auto" : "disabled");
+     form.cache.option = defaults.cache_option || "";
+     form.cache.scm_mask = defaults.scm_mask || "";
+diff --git a/src/lib/form-request.ts b/src/lib/form-request.ts
+index 197898c..5d4022d 100644
+--- a/src/lib/form-request.ts
++++ b/src/lib/form-request.ts
+@@ -119,8 +119,10 @@ export function buildRequestBody(form: GenerationForm) {
+         lora: buildLoraRequest(form),
+         vae_tiling_params: buildTilingRequest(form),
+-        cache_mode: form.cache.mode || "disabled",
+-        cache_option: String(form.cache.option || ""),
+-        scm_mask: String(form.cache.scm_mask || ""),
+-        scm_policy_dynamic: Boolean(form.cache.scm_policy_dynamic),
++        ...(form.cache.mode === "auto" ? {} : {
++            cache_mode: form.cache.mode || "disabled",
++            cache_option: String(form.cache.option || ""),
++            scm_mask: String(form.cache.scm_mask || ""),
++            scm_policy_dynamic: Boolean(form.cache.scm_policy_dynamic),
++        }),
+         output_format: form.output_format,
+         output_compression: parseNumber(form.output_compression, 100),
+@@ -230,6 +232,6 @@ export function buildRequestBodyForMode(mode: GenerationMode, form: GenerationFo
+             .map(({ is_high_noise, ...item }: { is_high_noise: boolean }) => item);
+     }
+-    if (features.cache) {
+-        if (!availableCacheModes(features).includes(request.cache_mode)) request.cache_mode = "disabled";
++    if (features.cache && request.cache_mode !== undefined) {
++        if (!availableCacheModes(features, mode).includes(request.cache_mode)) request.cache_mode = "disabled";
+         if (request.cache_mode === "disabled") delete request.cache_option;
+         if (!usesSCM(request.cache_mode)) {
+diff --git a/src/lib/generation-features.ts b/src/lib/generation-features.ts
+index f9880e1..1dce109 100644
+--- a/src/lib/generation-features.ts
++++ b/src/lib/generation-features.ts
+@@ -24,7 +24,8 @@ export function supportsFlowShift(scheduler: string, features: GenerationFeature
+ }
+
+-export function availableCacheModes(features: GenerationFeatures): string[] {
+-    if (!features.cache) return ["disabled"];
+-    return ["disabled", ...(features.cache_unet ? ["ucache"] : []),
++export function availableCacheModes(features: GenerationFeatures, mode: GenerationMode): string[] {
++    const defaults = mode === "video" ? ["auto", "disabled"] : ["disabled"];
++    if (!features.cache) return defaults;
++    return [...defaults, ...(features.cache_unet ? ["ucache"] : []),
+         ...(features.cache_dit ? ["easycache", "dbcache", "taylorseer", "cache-dit"] : []), "spectrum"];
+ }

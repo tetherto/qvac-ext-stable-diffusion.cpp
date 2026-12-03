@@ -19,6 +19,20 @@ if(SD_SERVER_BUILD_FRONTEND AND EXISTS "${FRONTEND_DIR}")
         message(STATUS "pnpm found: ${PNPM_EXECUTABLE}")
 
         set(HAVE_FRONTEND_BUILD ON)
+        find_package(Git REQUIRED)
+        set(FRONTEND_SOURCE_DIR "${FRONTEND_DIR}")
+        set(FRONTEND_DIR "${CMAKE_CURRENT_BINARY_DIR}/frontend-build")
+        set(GENERATED_HTML_HEADER "${FRONTEND_DIR}/dist/gen_index_html.h")
+
+        add_custom_target(${TARGET}_frontend_prepare
+            COMMAND "${CMAKE_COMMAND}"
+                "-DFRONTEND_SOURCE_DIR=${FRONTEND_SOURCE_DIR}"
+                "-DFRONTEND_BUILD_DIR=${FRONTEND_DIR}"
+                "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/prepare_frontend.cmake"
+            COMMENT "Preparing the bundled frontend source"
+            VERBATIM
+        )
 
         add_custom_target(${TARGET}_frontend_install
             COMMAND "${PNPM_EXECUTABLE}" --ignore-workspace -C "${FRONTEND_DIR}" install
@@ -41,6 +55,7 @@ if(SD_SERVER_BUILD_FRONTEND AND EXISTS "${FRONTEND_DIR}")
             VERBATIM
         )
 
+        add_dependencies(${TARGET}_frontend_install ${TARGET}_frontend_prepare)
         add_dependencies(${TARGET}_frontend_build ${TARGET}_frontend_install)
         add_dependencies(${TARGET}_frontend_header ${TARGET}_frontend_build)
 
