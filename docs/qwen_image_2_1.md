@@ -60,7 +60,7 @@ model-generated RGB beneath transparent pixels need not be neutral.
 
 Build the library with `SD_COREML=ON`. Export the official Diffusers VAE
 from its local `vae/` directory with PyTorch 2.7, diffusers 0.43, coremltools 9
-and NumPy 1.26.4. The exporter uses FP32 to preserve RGB and alpha.
+and NumPy 1.26.4.
 
 ```sh
 python script/coreml/convert_qwen_image_21_decoder.py \
@@ -70,14 +70,30 @@ xcrun coremlcompiler compile qwen-image-21-vae.mlpackage .
 ```
 
 Several sizes give a multifunction model (macOS 15 or later) with one function
-per size. The file stores one copy of the weights, so four sizes take 966 MB,
-the same as one.
+per size. The file stores one copy of the weights, so four sizes take 483 MB,
+the same as one. The exporter decodes one image with 4-D tensors only; the
+Diffusers decoder is written for video and folds channels into space through an
+8-D reshape. The two agree within 1e-4 in FP32, which the exporter checks.
+
+The export is FP16 by default. On an M3 Ultra's CPU and GPU it decoded in
+188 ms at 512×512, 422 ms at 768×768, 561 ms at 1024×768 and 740 ms at
+1024×1024, against 288, 558, 723 and 936 ms in FP32. On opaque images FP16
+differs from FP32 by 77–80 dB PSNR with alpha within 0.14/255. On a transparent
+512×512 image, premultiplied RGB differed by 60.3 dB and alpha by more than
+8/255 in 27 of 262,144 pixels, at most 99/255 at one edge pixel.
+`--precision fp32` keeps RGB and alpha exact.
 
 Pass `--model-args qwen_image_2_1_coreml_decoder=qwen-image-21-vae.mlmodelc`
 alongside the usual model and VAE paths. The same key is accepted by the C API
 in `sd_ctx_params_t.model_args`. Core ML uses CPU and GPU to decode untiled
 images of the exported sizes. Other sizes and tiled or circular decoding use
 the GGML VAE, and reference encoding uses the GGML encoder.
+
+The Neural Engine compiles the FP16 decoder, all 398 operations, but on an M3
+Ultra it decoded 512×512 in 485 ms against 190 ms on CPU and GPU, with RGB at
+40.2 dB and alpha up to 4.9/255 from FP32. The decoder therefore always uses
+CPU and GPU. The Diffusers graph's 5-D and 8-D tensors kept the Neural Engine
+compiler busy for over an hour without finishing.
 
 ## Core ML denoiser on macOS
 
