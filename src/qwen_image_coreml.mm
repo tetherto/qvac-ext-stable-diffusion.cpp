@@ -331,10 +331,12 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
             }
             return stages;
         };
+        MLModelDescription* first = nil;
         if (!listed[0].empty()) {
             for (const auto& [name, description] : listed[0]) {
                 if (!add_function(name, stages_of(name)))
                     return nullptr;
+                first = description;
             }
         } else {
             qwen_coreml::Function probe;
@@ -346,6 +348,7 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
             if (!add_function("", stages))
                 return nullptr;
             model->functions.back().stages = probe.stages;
+            first = stages.front();
         }
         std::string sizes;
         for (const qwen_coreml::Function& f : model->functions)
@@ -354,6 +357,12 @@ QwenImageCoreMLModel* qwen_image_coreml_open(const char* path, std::string* erro
         LOG_INFO("%s: %zu chunk(s), %d layers, sizes:%s%s, compute units %s", qwen_coreml::kTag, model->urls.size(),
                  model->layers, sizes.c_str(), model->computes_prefix ? ", computes the prefix" : "",
                  sd_coreml::compute_units_name(model->compute_units));
+        // The exporter records which Diffusers checkpoint it read; nothing ties that to the GGUF file.
+        NSDictionary* creator = first.metadata[MLModelCreatorDefinedKey];
+        NSString* source      = [creator[@"qwen21.source_sha256"] isKindOfClass:[NSString class]] ? creator[@"qwen21.source_sha256"] : nil;
+        LOG_INFO("%s: exported from %s", qwen_coreml::kTag,
+                 source ? ("Diffusers checkpoint with config and index SHA-256 " + std::string(source.UTF8String)).c_str()
+                        : "an unrecorded checkpoint");
         return model.release();
     }
 }
@@ -565,8 +574,18 @@ bool qwen_image_coreml_predict(QwenImageCoreMLModel* model,
             for (int layer = 0; layer < model->layers; ++layer) {
                 for (NSString* kind in @[ @"k", @"v" ]) {
                     MLFeatureValue* value = values[[NSString stringWithFormat:@"new_%@_%d", kind, layer]];
-                    if (value == nil) {
-                        *error = "the step returned no new prefix for layer " + std::to_string(layer);
+                    MLMultiArray* array = value.multiArrayValue;
+                    // Later steps take these as prefix_k_<i> [1, 32, P, 128] and prefix_v_<i> [1, P, 32, 128] in FP16.
+                    const bool is_k = [kind isEqualToString:@"k"];
+                    const std::vector<int64_t> expected = is_k ? std::vector<int64_t>{1, kHeads, prefix_length, kHeadDim}
+                                                               : std::vector<int64_t>{1, prefix_length, kHeads, kHeadDim};
+                    std::vector<int64_t> shape;
+                    for (NSNumber* d in array.shape)
+                        shape.push_back(d.longLongValue);
+                    if (array == nil || array.dataType != MLMultiArrayDataTypeFloat16 || shape != expected) {
+                        *error = std::string("the step's new_") + kind.UTF8String + "_" + std::to_string(layer) + " must be " +
+                                 (array == nil ? "returned" : "FP16 " + sd_coreml::shape_str(expected.data(), expected.size()) +
+                                                                  ", got " + sd_coreml::shape_str(shape.data(), shape.size()));
                         return false;
                     }
                     kv[[NSString stringWithFormat:@"prefix_%@_%d", kind, layer]] = value;

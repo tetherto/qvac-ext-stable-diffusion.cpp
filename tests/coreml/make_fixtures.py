@@ -19,7 +19,8 @@ They have the I/O of the real sidecars but a few ops each, with outputs test_cor
          qwen_joint/ also takes a new prefix (context, ref_tokens, prefix_index, prefix_mask, prefix_rope_cos and
          prefix_rope_sin, key_bias) and adds 0.001 * sum(context) + 0.002 * sum(ref_tokens) + 0.0001 * sum(prefix_index)
          + 0.001 * sum(prefix_mask) + 0.01 * sum(prefix_rope_cos) - 0.01 * sum(prefix_rope_sin) + 1e-7 * sum(key_bias)
-         to c; it returns new_k_0 = prefix_rope_cos repeated to [1, 32, P, 128] and new_v_0 = new_k_0 as [1, P, 32, 128]
+         to c; it returns new_k_0 = prefix_rope_cos repeated to [1, 32, P, 128] and new_v_0 = new_k_0 as [1, P, 32, 128];
+         qwen_joint_fp32_kv/ returns them in FP32; both record the source checkpoint "fixture-checkpoint"
   tae:   image = nearest 8x upsampling of latent channels 0..2 (tae_x16: 16x, the scale of TAEF2); tae_multi is tae
          as a multifunction model with functions for 8x8 and 16x8 latents
 
@@ -214,8 +215,9 @@ def qwen(kind="flexible"):
                       minimum_deployment_target=ct.target.iOS17)
 
 
-def qwen_joint():
-    """The Qwen fixture that also computes a new prefix's K/V (see the module docstring)."""
+def qwen_joint(kv_dtype="fp16"):
+    """The Qwen fixture that also computes a new prefix's K/V (see the module docstring); kv_dtype "fp32" returns
+    them in FP32, which the engine refuses to cache."""
     h, w, tokens, cached, new, text, refs, keys = (get_new_symbol() for _ in range(8))
     shapes = {
         "latent": ((1, QWEN_CHANNELS, h, w), types.fp32),
@@ -250,7 +252,7 @@ def qwen_joint():
         output = mb.reshape(x=mb.add(x=mb.mul(x=latent, y=np.float32(0.5)), y=c), shape=[1, QWEN_CHANNELS, -1],
                             name="output")
         k = mb.tile(x=mb.concat(values=[prefix_rope_cos, prefix_rope_cos], axis=-1), reps=[1, QWEN_HEADS, 1, 1])
-        k = mb.cast(x=k, dtype="fp16", name="new_k_0")
+        k = mb.cast(x=k, dtype=kv_dtype, name="new_k_0")
         v = mb.transpose(x=k, perm=[0, 2, 1, 3], name="new_v_0")
         return output, k, v
 
@@ -276,8 +278,10 @@ def qwen_joint():
     dtypes = {"prefix_index": np.int32, "prefix_mask": np.float16, "key_bias": np.float16,
               "prefix_k_0": np.float16, "prefix_v_0": np.float16}
     inputs = [ct.TensorType(name=name, shape=ct.Shape(dims[name]), dtype=dtypes.get(name, np.float32)) for name in dims]
-    return ct.convert(prog, convert_to="mlprogram", inputs=inputs, compute_precision=ct.precision.FLOAT32,
-                      minimum_deployment_target=ct.target.iOS17)
+    model = ct.convert(prog, convert_to="mlprogram", inputs=inputs, compute_precision=ct.precision.FLOAT32,
+                       minimum_deployment_target=ct.target.iOS17)
+    model.user_defined_metadata["qwen21.source_sha256"] = "fixture-checkpoint"
+    return model
 
 
 def tae(scale, h=H, w=W):
@@ -333,6 +337,7 @@ def main():
     fixtures["qwen_wide_prefix/chunk1.mlpackage"] = qwen("wide_prefix")
     fixtures["qwen_transposed/chunk1.mlpackage"] = qwen("transposed")
     fixtures["qwen_joint/chunk1.mlpackage"] = qwen_joint()
+    fixtures["qwen_joint_fp32_kv/chunk1.mlpackage"] = qwen_joint("fp32")
     fixtures["tae_multi.mlpackage"] = {"tae_64x64": tae(8), "tae_128x64": tae(8, H, 2 * W)}
     for name, model in fixtures.items():
         (out / name).parent.mkdir(parents=True, exist_ok=True)

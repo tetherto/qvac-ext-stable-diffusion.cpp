@@ -3,8 +3,9 @@
 The diffusers decoder is written for video: each conv squeezes and unsqueezes a time axis, its norms work on 5-D
 tensors, and each up block's shortcut folds repeated channels into space through an 8-D reshape. The exported graph
 decodes one image with the same weights and 4-D tensors only: for a single frame the shortcut picks channels and
-upsamples them, and the temporal upsampling convolution never runs. In FP16 this runs in 190 ms instead of 316 ms
-on an M3 Ultra's GPU at 512x512, and it is the form the Neural Engine compiler accepts.
+upsamples them, and the temporal upsampling convolution never runs. On an M3 Ultra's CPU and GPU it decodes
+512x512 in 208 ms in FP32, against 288 ms for the Diffusers graph, and it is the form the Neural Engine compiler
+accepts.
 """
 
 import argparse
@@ -144,8 +145,9 @@ def main():
                         help="image sizes in pixels, WIDTHxHEIGHT[,WIDTHxHEIGHT...]; several give a multifunction "
                              "model (macOS 15) with one function per size sharing one copy of the weights")
     parser.add_argument("--out", required=True, type=Path, help="output .mlpackage")
-    parser.add_argument("--precision", choices=("fp16", "fp32"), default="fp16",
-                        help="fp16 (default) is 74.6 dB from FP32 in RGB with alpha within 0.1/255 at 512x512")
+    parser.add_argument("--precision", choices=("fp32", "fp16"), default="fp32",
+                        help="fp32 (default) keeps RGB and alpha exact. fp16 is about 10%% faster and half the size, but "
+                             "can move alpha at transparent edges: on four 512x512 RGBA images, up to 99/255 at one pixel")
     args = parser.parse_args()
 
     sizes = parse_sizes(parser, args.size)

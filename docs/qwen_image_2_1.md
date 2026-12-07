@@ -70,18 +70,22 @@ xcrun coremlcompiler compile qwen-image-21-vae.mlpackage .
 ```
 
 Several sizes give a multifunction model (macOS 15 or later) with one function
-per size. The file stores one copy of the weights, so four sizes take 483 MB,
+per size. The file stores one copy of the weights, so four sizes take 966 MB,
 the same as one. The exporter decodes one image with 4-D tensors only; the
 Diffusers decoder is written for video and folds channels into space through an
 8-D reshape. The two agree within 1e-4 in FP32, which the exporter checks.
 
-The export is FP16 by default. On an M3 Ultra's CPU and GPU it decoded in
-188 ms at 512×512, 422 ms at 768×768, 561 ms at 1024×768 and 740 ms at
-1024×1024, against 288, 558, 723 and 936 ms in FP32. On opaque images FP16
-differs from FP32 by 77–80 dB PSNR with alpha within 0.14/255. On a transparent
-512×512 image, premultiplied RGB differed by 60.3 dB and alpha by more than
-8/255 in 27 of 262,144 pixels, at most 99/255 at one edge pixel.
-`--precision fp32` keeps RGB and alpha exact.
+On an M3 Ultra's CPU and GPU, the exported decoder took 208 ms at 512×512,
+471 ms at 768×768, 623 ms at 1024×768 and 827 ms at 1024×1024, against 288,
+558, 723 and 936 ms for a conversion of the Diffusers graph.
+
+`--precision fp16` is 10–12% faster and half the size, but can change alpha at
+transparent edges. Decoding four 512×512 RGBA generations (an apple, a perfume
+bottle, smoke and a sticker) with the same latents in both precisions, opaque
+pixels matched within 1/255. Alpha matched within 4/255 on three images; on the
+apple, 27 of 262,144 pixels differed by more than 8/255, by up to 99/255.
+Running the decoder's last norm and convolution in FP32 did not change this, so
+FP32 is the default.
 
 Pass `--model-args qwen_image_2_1_coreml_decoder=qwen-image-21-vae.mlmodelc`
 alongside the usual model and VAE paths. The same key is accepted by the C API
@@ -91,9 +95,9 @@ the GGML VAE, and reference encoding uses the GGML encoder.
 
 The Neural Engine compiles the FP16 decoder, all 398 operations, but on an M3
 Ultra it decoded 512×512 in 485 ms against 190 ms on CPU and GPU, with RGB at
-40.2 dB and alpha up to 4.9/255 from FP32. The decoder therefore always uses
-CPU and GPU. The Diffusers graph's 5-D and 8-D tensors kept the Neural Engine
-compiler busy for over an hour without finishing.
+40.2 dB and alpha up to 4.9/255 from FP32 on opaque images. The decoder
+therefore always uses CPU and GPU. The Diffusers graph's 5-D and 8-D tensors
+kept the Neural Engine compiler busy for over an hour without finishing.
 
 ## Core ML denoiser on macOS
 
@@ -122,7 +126,11 @@ done
 
 Pass the folder with `--coreml-diffusion qwen21_dit`. The weights must match
 the export's 32 layers, hidden size 4096 and 64 latent channels; otherwise
-loading fails. LoRAs are rejected. Core ML uses CPU and GPU by default; set
+loading fails. Matching sizes do not show that both come from the same
+checkpoint, and the engine cannot check it: the GGUF is a separate conversion.
+The exporter records a SHA-256 of the Diffusers checkpoint's `config.json` and
+weight index in each chunk, and the engine logs it at load. Exports from
+before this record are logged as unrecorded. LoRAs are rejected. Core ML uses CPU and GPU by default; set
 `SD_COREML_COMPUTE_UNITS` to override this.
 
 `--no-prefix` exports chunks that take the prefix K/V from GGML instead. GGML
@@ -149,25 +157,26 @@ divided by 16 (`--rescale`), an exact rewrite, because every read of it goes
 through a LayerNorm without affine parameters. This keeps FP16 activations
 finite.
 
-Measured on a Mac Studio with an M3 Ultra (96 GB) running macOS 26.7.1, with 30
-Euler steps, CFG 6 and seed 42. `sd-server` requests after a 512×512 warm-up,
-with the four-size decoder:
+Measured on a Mac Studio with an M3 Ultra (96 GB) running macOS 26.7.1, after
+a reboot, with 30 Euler steps, CFG 6 and seed 42, using the default export (Core
+ML runs every step) and a four-size decoder exported with `--precision fp16`,
+which decodes about 20–90 ms faster per image than the FP32 default. `sd-server` requests after a
+512×512 warm-up:
 
 | Size | Metal sampling | Core ML sampling | Metal image | Core ML image | PSNR |
 | --- | --- | --- | --- | --- | --- |
-| 512×512 | 114.61 s | 65.03 s | 116.39 s | 65.44 s | 24.0 dB |
-| 768×768 | 259.21 s | 143.30 s | 263.43 s | 151.11 s | 28.6 dB |
-| 1024×768 | 352.50 s | 188.77 s | 358.17 s | 196.70 s | 27.6 dB |
-| 1024×1024 | 477.14 s | 251.10 s | 484.55 s | 257.68 s | 24.2 dB |
+| 512×512 | 112.75 s | 58.38 s | 114.36 s | 58.57 s | 24.0 dB |
+| 768×768 | 256.69 s | 126.52 s | 260.51 s | 127.77 s | 28.6 dB |
+| 1024×768 | 347.17 s | 170.22 s | 352.22 s | 171.60 s | 27.6 dB |
+| 1024×1024 | 471.97 s | 231.35 s | 478.62 s | 232.92 s | 24.2 dB |
 
-Each decoder function loads on the first latent of its size: in a new compile
-cache this took about 6–7 s, from a warm cache 2.2 s at 1024×1024. Later
-decodes took 0.39 s at 512×512 and 0.56–0.94 s at the larger sizes. The server
-peaked at 17.6 GB of resident memory, against 11.3 GB on Metal.
+Each decoder function loads on the first latent of its size, which took
+1.1–1.4 s in a new compile cache; later decodes at 512×512 took 0.19 s. The
+server peaked at 15.0 GB of resident memory, against 11.3 GB on Metal.
 
-With `sd-cli` at 1024×1024, an init image at strength 0.6 took 183.55 s against
-340.55 s on Metal (32.8 dB PSNR), and a reference edit took 362.06 s against
-586.76 s (33.7 dB).
+With `sd-cli` at 1024×1024, an init image at strength 0.6 took 152.23 s against
+311.18 s on Metal (32.8 dB PSNR), and a reference edit took 301.83 s against
+570.20 s (33.7 dB).
 
 Against a captured GGML step at 512×512, the Core ML output has a normalized
 RMSE of 0.066 when it computes the prefix and 0.069 on GGML's cached prefix;
@@ -182,10 +191,11 @@ Peak resident memory with `sd-cli`:
 | --- | --- | --- | --- |
 | 512×512 text-to-image | 11.2 GB | 14.0 GB | 19.3 GB |
 | 512×512 reference edit | 13.5 GB | 16.7 GB | – |
-| 1024×1024 init image | 10.9 GB | 14.6 GB | 19.2 GB |
-| 1024×1024 reference edit | 19.4 GB | 22.2 GB | 31.6 GB |
+| 1024×1024 init image | 11.0 GB | 13.6 GB | 19.2 GB |
+| 1024×1024 reference edit | 19.3 GB | 22.3 GB | 31.6 GB |
 
-Core ML holds the 7.1 GB of palettized chunks and the 0.97 GB decoder. With
+The 512×512 rows and the `--no-prefix` column were measured with the FP32
+decoder. Core ML holds the 7.1 GB of palettized chunks and the decoder. With
 `--no-prefix`, GGML also holds its 4.2 GB denoiser and its own copy of the
 prefix K/V. macOS reports a peak memory footprint 1.3–3.6 GB above these
 figures for Core ML, because it also counts GPU allocations. The first load of

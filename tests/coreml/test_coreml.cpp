@@ -544,6 +544,8 @@ void test_qwen_joint(const std::string& dir) {
         return;
     }
     CHECK(qwen_image_coreml_computes_prefix(model) && !qwen_image_coreml_computes_prefix(legacy));
+    CHECK(log_has("exported from Diffusers checkpoint with config and index SHA-256 fixture-checkpoint"));
+    CHECK(log_has("exported from an unrecorded checkpoint"));
     auto latent = ramp(kChannels * tokens, 1.0f, -0.5f);
     auto cos    = ramp(tokens * kPairs, 0.5f, 0.0f);
     auto sin    = ramp(tokens * kPairs, 0.25f, 0.1f);
@@ -598,6 +600,16 @@ void test_qwen_joint(const std::string& dir) {
     CHECK(error.find("takes the prefix K/V from GGML") != std::string::npos);
     qwen_image_coreml_close(model);
     qwen_image_coreml_close(legacy);
+
+    // K/V of the wrong type are refused instead of being cached for later steps.
+    QwenImageCoreMLModel* fp32_kv = qwen_image_coreml_open((dir + "/qwen_joint_fp32_kv").c_str(), &error);
+    CHECK(fp32_kv != nullptr);
+    if (fp32_kv != nullptr) {
+        CHECK(!qwen_image_coreml_predict(fp32_kv, "p", latent.data(), h, w, timestep, cos.data(), sin.data(), out.data(), &error, &in));
+        CHECK(error.find("must be FP16 [1, 32, 3, 128]") != std::string::npos);
+        CHECK(!qwen_image_coreml_has_prefix(fp32_kv, "p", p));
+        qwen_image_coreml_close(fp32_kv);
+    }
 }
 
 // ---- pipeline tests with the real SDXS artifacts ----

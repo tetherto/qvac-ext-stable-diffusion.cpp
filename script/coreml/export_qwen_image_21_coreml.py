@@ -384,8 +384,22 @@ model.save(package)
 """
 
 
-def convert_function(args, np, torch, module, names, shapes, outputs, fp32_inputs, keep_fp32, package):
-    """Traces module, converts it with names' shapes (Core ML shapes or RangeDims) and saves it to package."""
+def source_fingerprint(weights):
+    """Which Diffusers checkpoint an export read: the model class, and SHA-256 of its config.json and weight index.
+
+    The engine logs it at load. It cannot compare it with the GGUF, which is a separate conversion."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for name in ("config.json", "diffusion_pytorch_model.safetensors.index.json"):
+        digest.update((weights / name).read_bytes())
+    model = json.loads((weights / "config.json").read_text()).get("_class_name", "unknown")
+    return {"qwen21.source_model": model, "qwen21.source_sha256": digest.hexdigest()}
+
+
+def convert_function(args, np, torch, module, names, shapes, outputs, fp32_inputs, keep_fp32, package, metadata=None):
+    """Traces module, converts it with names' shapes (Core ML shapes or RangeDims) and saves it to package with
+    metadata among its user-defined metadata."""
     import coremltools as ct
 
     dtypes = {"prefix_index": (torch.int32, np.int32)}
@@ -420,6 +434,73 @@ def convert_function(args, np, torch, module, names, shapes, outputs, fp32_input
         subprocess.run([sys.executable, "-c", PALETTIZE, str(package), str(args.palette_bits), str(args.kmeans_workers)],
                        check=True)
         print(f"{package.name}: palettized to {args.palette_bits} bits in {time.perf_counter() - started:.0f}s", flush=True)
+    if metadata:
+        tag_package(package, metadata)
+
+
+def tag_package(package, metadata):
+    """Adds metadata to a saved package's user-defined metadata."""
+    import coremltools as ct
+
+    model = ct.models.MLModel(str(package), skip_model_load=True)
+    model.user_defined_metadata.update(metadata)
+    tagged = package.with_name(package.stem + ".tagged.mlpackage")
+    shutil.rmtree(tagged, ignore_errors=True)
+    model.save(str(tagged))  # saving over the package it was read from could lose its weights
+    del model
+    shutil.rmtree(package)
+    tagged.rename(package)
+
+
+def input_shapes(ct, lo, hi, size, max_size, max_prefix, with_prefix):
+    """Each input's shape for layers [lo, hi): fixed ints, or RangeDims for flexible sizes and prefixes. Trace
+    examples (the RangeDims' defaults) stay inside the ranges, so small limits convert too."""
+    if size == "any":
+        side = min(32, max_size // 16)  # 512x512 unless --max-size is smaller
+        h = w = side
+    else:
+        width, height = (int(v) for v in size.lower().split("x"))
+        h, w = height // 16, width // 16
+    tokens, example_prefix = h * w, min(32, max_prefix)
+    prefix_dim = ct.RangeDim(lower_bound=1, upper_bound=max_prefix, default=example_prefix)
+    shapes = {"latent": (1, CHANNELS, h, w), "timesteps": (1,), "rope_cos": (1, 1, tokens, HEAD_DIM // 2),
+              "rope_sin": (1, 1, tokens, HEAD_DIM // 2), f"hidden_{lo}": (1, tokens, HIDDEN),
+              "mod": (1, 4 * HIDDEN), "temb": (1, HIDDEN)}
+    if size == "any":
+        # Core ML's GPU runs dynamic shapes, so one function serves every image size.
+        side_dim = lambda: ct.RangeDim(lower_bound=1, upper_bound=max_size // 16, default=h)
+        token_dim = ct.RangeDim(lower_bound=1, upper_bound=(max_size // 16) ** 2, default=tokens)
+        shapes.update({"latent": (1, CHANNELS, side_dim(), side_dim()), "rope_cos": (1, 1, token_dim, HEAD_DIM // 2),
+                       "rope_sin": (1, 1, token_dim, HEAD_DIM // 2), f"hidden_{lo}": (1, token_dim, HIDDEN)})
+    for i in range(lo, hi):
+        shapes[f"prefix_k_{i}"] = (1, HEADS, prefix_dim, HEAD_DIM)
+        shapes[f"prefix_v_{i}"] = (1, prefix_dim, HEADS, HEAD_DIM)
+    if with_prefix:
+        # Separate ranges: the cached and the new prefix are never both real.
+        new_dim = ct.RangeDim(lower_bound=1, upper_bound=max_prefix, default=example_prefix)
+        shapes.update({"context": (1, ct.RangeDim(lower_bound=1, upper_bound=max_prefix, default=example_prefix), HIDDEN),
+                       "ref_tokens": (1, ct.RangeDim(lower_bound=1, upper_bound=max_prefix, default=1), CHANNELS),
+                       "prefix_index": (new_dim,), "prefix_mask": (1, 1, new_dim, new_dim),
+                       "prefix_rope_cos": (1, 1, new_dim, HEAD_DIM // 2), "prefix_rope_sin": (1, 1, new_dim, HEAD_DIM // 2),
+                       f"prefix_hidden_{lo}": (1, new_dim, HIDDEN),
+                       "key_bias": (1, 1, 1, ct.RangeDim(lower_bound=2, upper_bound=2 * max_prefix, default=2 * example_prefix))})
+    return shapes
+
+
+def check_limits(size, max_size, max_prefix):
+    """The reason the export limits are unusable, or None."""
+    if max_size < 16 or max_size % 16:
+        return "--max-size must be a positive multiple of 16"
+    if max_prefix < 1:
+        return "--max-prefix must be at least 1"
+    if size != "any":
+        try:
+            width, height = (int(v) for v in size.lower().split("x"))
+        except ValueError:
+            return "--size must be WIDTHxHEIGHT or 'any'"
+        if width <= 0 or height <= 0 or width % 16 or height % 16:
+            return "--size must be a multiple of 16 in each dimension, or 'any'"
+    return None
 
 
 def export_chunk(args, np, torch):
@@ -433,15 +514,8 @@ def export_chunk(args, np, torch):
     if final.exists():
         raise SystemExit(f"{final} already exists")
     flexible = args.size == "any"
-    if flexible:
-        width = height = 512  # trace example; the exported model takes any size up to --max-size
-    else:
-        width, height = (int(v) for v in args.size.lower().split("x"))
-        if width % 16 or height % 16:
-            raise SystemExit("--size must be a multiple of 16 in each dimension, or 'any'")
-    h, w, tokens = height // 16, width // 16, (height // 16) * (width // 16)
     print(f"Chunk {args.chunk}: layers {lo}-{hi - 1}, " +
-          (f"any size up to {args.max_size}x{args.max_size}" if flexible else f"{width}x{height}") +
+          (f"any size up to {args.max_size}x{args.max_size}" if flexible else args.size) +
           ("" if args.no_prefix else ", computing the prefix"), flush=True)
     started = time.perf_counter()
     shared = (("img_in.", "time_text_embed.", "modulation.") if lo == 0 else ()) + \
@@ -451,32 +525,10 @@ def export_chunk(args, np, torch):
     layers = tuple(f"transformer_blocks.{i}." for i in range(lo, hi))
     weights = load_weights(args.weights, lambda name: name.startswith(shared + layers), torch)
 
-    example_prefix = 32
-    prefix_dim = ct.RangeDim(lower_bound=1, upper_bound=args.max_prefix, default=example_prefix)
-    shapes = {"latent": (1, CHANNELS, h, w), "timesteps": (1,), "rope_cos": (1, 1, tokens, HEAD_DIM // 2),
-              "rope_sin": (1, 1, tokens, HEAD_DIM // 2), f"hidden_{lo}": (1, tokens, HIDDEN),
-              "mod": (1, 4 * HIDDEN), "temb": (1, HIDDEN)}
-    if flexible:
-        # Core ML's GPU runs dynamic shapes, so one function serves every image size.
-        side = lambda default: ct.RangeDim(lower_bound=1, upper_bound=args.max_size // 16, default=default)
-        token_dim = ct.RangeDim(lower_bound=1, upper_bound=(args.max_size // 16) ** 2, default=tokens)
-        shapes.update({"latent": (1, CHANNELS, side(h), side(w)), "rope_cos": (1, 1, token_dim, HEAD_DIM // 2),
-                       "rope_sin": (1, 1, token_dim, HEAD_DIM // 2), f"hidden_{lo}": (1, token_dim, HIDDEN)})
-    for i in range(lo, hi):
-        shapes[f"prefix_k_{i}"] = (1, HEADS, prefix_dim, HEAD_DIM)
-        shapes[f"prefix_v_{i}"] = (1, prefix_dim, HEADS, HEAD_DIM)
-    engine_f32 = {"latent", "timesteps", "rope_cos", "rope_sin"}
-
     with_prefix = not args.no_prefix
+    shapes = input_shapes(ct, lo, hi, args.size, args.max_size, args.max_prefix, with_prefix)
+    engine_f32 = {"latent", "timesteps", "rope_cos", "rope_sin"}
     if with_prefix:
-        # Separate ranges: the cached and the new prefix are never both real.
-        new_dim = ct.RangeDim(lower_bound=1, upper_bound=args.max_prefix, default=example_prefix)
-        shapes.update({"context": (1, ct.RangeDim(lower_bound=1, upper_bound=args.max_prefix, default=example_prefix), HIDDEN),
-                       "ref_tokens": (1, ct.RangeDim(lower_bound=1, upper_bound=args.max_prefix, default=1), CHANNELS),
-                       "prefix_index": (new_dim,), "prefix_mask": (1, 1, new_dim, new_dim),
-                       "prefix_rope_cos": (1, 1, new_dim, HEAD_DIM // 2), "prefix_rope_sin": (1, 1, new_dim, HEAD_DIM // 2),
-                       f"prefix_hidden_{lo}": (1, new_dim, HIDDEN),
-                       "key_bias": (1, 1, 1, ct.RangeDim(lower_bound=2, upper_bound=2 * args.max_prefix, default=2 * example_prefix))})
         engine_f32 |= {"context", "ref_tokens", "prefix_rope_cos", "prefix_rope_sin"}
     args.output.mkdir(parents=True, exist_ok=True)
     package = args.output / f".chunk{args.chunk}.mlpackage"
@@ -485,7 +537,7 @@ def export_chunk(args, np, torch):
     gc.collect()
     keep_fp32 = (["timesteps"] + (["context"] if with_prefix else [])) if lo == 0 else []
     convert_function(args, np, torch, step, chunk_inputs(lo, hi, with_prefix), shapes, chunk_outputs(lo, hi, with_prefix),
-                     engine_f32, keep_fp32, package)
+                     engine_f32, keep_fp32, package, source_fingerprint(args.weights))
     del step
     gc.collect()
     print(f"converted in {time.perf_counter() - started:.0f}s", flush=True)
@@ -532,18 +584,41 @@ def verify(args, np):
     if not with_prefix:
         return
 
+    report, failure = check_first_step(models, bounds, fixture, prefix_fixture, reference, prefix, args.max_nrmse, np)
+    print(json.dumps(report, indent=2), flush=True)
+    if failure:
+        raise SystemExit(failure)
+
+
+def check_first_step(models, bounds, fixture, prefix_fixture, reference, prefix, max_nrmse, np):
+    """Runs the step that computes the prefix, then a cached step on the K/V it returned, as sampling does.
+
+    Both outputs must match GGML's. GGML's own prefix comes from its quantized weights, so the K/V themselves are
+    only reported; a cache that is wrong shows up in the cached step. Returns (report, failure or None)."""
     first = {**fixture, **prefix_fixture, **placeholder_cache(np), "key_bias": key_bias(1, prefix, True, np)}
     started = time.perf_counter()
     actual, new = run_chunks(models, bounds, first, True)
-    first_seconds = time.perf_counter() - started
-    worst = max((metrics(new["new_" + name[7:]], fixture[name], np)["normalized_rmse"], name)
-                for name in fixture if name.startswith(("prefix_k_", "prefix_v_")))
-    comparison, failure = judge(actual, reference, args.max_nrmse, np)
-    print(json.dumps({"computing_the_prefix": {"seconds": first_seconds, **comparison},
-                      "worst_prefix_layer": worst[1], "worst_prefix_nrmse": worst[0]}, indent=2), flush=True)
-    # GGML's prefix comes from its quantized weights, so later layers differ more; the step output is the check.
-    if failure or not math.isfinite(worst[0]):
-        raise SystemExit(failure or f"the Core ML prefix is not finite ({worst[1]})")
+    seconds = time.perf_counter() - started
+    report = {"computing_the_prefix": {"seconds": seconds}}
+    comparison, failure = judge(actual, reference, max_nrmse, np)
+    report["computing_the_prefix"].update(comparison)
+    if failure:
+        return report, failure
+    cache = {}
+    for name in fixture:
+        if not name.startswith(("prefix_k_", "prefix_v_")):
+            continue
+        value = np.asarray(new["new_" + name[7:]])
+        if value.shape != fixture[name].shape or not np.isfinite(value).all():
+            return report, f"the returned {name} is {value.shape} or not finite; expected {fixture[name].shape}"
+        cache[name] = value.astype(np.float16)
+    worst = max((metrics(cache[name], fixture[name], np)["normalized_rmse"], name) for name in cache)
+    report.update(worst_prefix_layer=worst[1], worst_prefix_nrmse=worst[0])
+    cached = {**fixture, **cache, **placeholder_prefix(np), "key_bias": key_bias(prefix, 1, False, np)}
+    actual, _ = run_chunks(models, bounds, cached, True)
+    comparison, failure = judge(actual, reference, max_nrmse, np)
+    report["cached_step_on_returned_prefix"] = comparison
+    return report, failure and f"a cached step on the returned prefix fails: {failure}"
 
 
 def main():
@@ -572,6 +647,8 @@ def main():
     if args.rescale < 1 or not math.log2(args.rescale).is_integer():
         parser.error("--rescale must be a power of two")
     args.cuts = sorted(int(c) for c in args.cuts.split(","))
+    if args.mode == "chunk" and (problem := check_limits(args.size, args.max_size, args.max_prefix)):
+        parser.error(problem)
 
     import numpy as np
     import torch
