@@ -40,14 +40,16 @@ dimension first:
 | Prepared text | F32 `[2304, L]`, including the learned suffix tokens |
 | Timestep features | F32 `[256, 1]`, sine features followed by cosine features |
 | RoPE matrices | F32 `[2, 2, 64, H*W+L]`, image tokens before text tokens |
-| Optional suffix mask | F16 additive attention mask in GGML flash-attention layout |
+| Optional suffix mask | Contiguous F16 additive mask `[H*W+L, H*W+L]`, keys first; query dimension may be padded larger |
 | Velocity output | F32 `[96, H*W]`, containing the BF16-rounded head output |
 
 `prepare_text` accepts the adapter's F32 text tokens and text-only RoPE matrices.
 `forward` accepts already refined text and applies the complete image denoiser.
 The caller supplies sinusoidal time features, centred positional matrices and
-the optional suffix mask. Graph inputs must be restored before each evaluation;
-the graph allocator can reuse their buffers after their last read.
+the optional suffix mask. A per-key `[H*W+L, 1]` bias must be expanded across
+all query rows before it is passed as a suffix mask. Graph inputs must be restored
+before each evaluation; the graph allocator can reuse their buffers after their
+last read.
 
 Prompt emphasis, stochastic three-quarter routing, multiple samples and LoRA
 adapters are not exposed by this component. Unsupported paths must not be

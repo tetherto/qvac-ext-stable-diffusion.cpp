@@ -6,6 +6,7 @@
 #include <cmath>
 #include <stdexcept>
 #include "model/common/ggml_block.hpp"
+#include "model/common/rope.hpp"
 
 namespace DFlow {
     struct DFlowConfig {
@@ -70,25 +71,31 @@ namespace DFlow {
     class Projection : public GGMLBlock {
         int64_t input_, output_;
         bool bias_;
+        bool pointwise_conv_;
 
         void init_params(ggml_context* c, const String2TensorStorage& weights, const std::string prefix) override {
-            params["weight"] = ggml_new_tensor_2d(c, get_type(prefix + "weight", weights, GGML_TYPE_BF16), input_, output_);
+            auto type        = get_type(prefix + "weight", weights, GGML_TYPE_BF16);
+            params["weight"] = pointwise_conv_ ? ggml_new_tensor_4d(c, type, 1, 1, input_, output_)
+                                               : ggml_new_tensor_2d(c, type, input_, output_);
             if (bias_) {
                 params["bias"] = ggml_new_tensor_1d(c, get_type(prefix + "bias", weights, GGML_TYPE_BF16), output_);
             }
         }
 
     public:
-        Projection(int64_t input, int64_t output, bool bias = true)
-            : input_(input), output_(output), bias_(bias) {}
+        Projection(int64_t input, int64_t output, bool bias = true, bool pointwise_conv = false)
+            : input_(input), output_(output), bias_(bias), pointwise_conv_(pointwise_conv) {}
 
         ggml_tensor* forward(ggml_context* c, ggml_tensor* x) {
             auto w = params.at("weight");
+            if (pointwise_conv_) {
+                w = ggml_reshape_2d(c, w, input_, output_);
+            }
             if (w->type == GGML_TYPE_F32) {
                 w = ggml_cast(c, w, GGML_TYPE_BF16);
             }
             auto y = ggml_mul_mat(c, w, round_bf16(c, x));
-            ggml_mul_mat_set_prec(y, GGML_PREC_F32);
+            ggml_ext_set_acc_precision(y, GGML_PREC_F32);
             if (bias_) {
                 y = ggml_add(c, y, round_bf16(c, params.at("bias")));
             }
@@ -163,13 +170,21 @@ namespace DFlow {
                 return ggml_reshape_4d(c, slice_channels(c, qkv, index * config_.width, config_.width),
                                        config_.head_width, config_.heads, x->ne[1], 1);
             };
+#ifdef SD_GGML_HAS_ROPE_FLUX
             auto q = round_bf16(c, ggml_rope_flux(c, norm(c, "attn.q_norm", split(0)), pe));
             auto k = round_bf16(c, ggml_rope_flux(c, norm(c, "attn.k_norm", split(1)), pe));
             auto v = ggml_rope_flux(c, split(2), nullptr);
-            q      = round_bf16(c, ggml_scale(c, q, query_scale));
-            y      = ggml_flash_attn_ext(c, q, ggml_cast(c, k, GGML_TYPE_F16), ggml_cast(c, v, GGML_TYPE_F16),
-                                         attention_mask, 1.f / std::sqrt(float(config_.head_width)), 0.f, 0.f);
-            ggml_flash_attn_ext_set_prec(y, GGML_PREC_F32);
+#else
+            GGMLRunnerContext rope_ctx;
+            rope_ctx.ggml_ctx = c;
+            auto q            = round_bf16(c, Rope::apply_rope(&rope_ctx, norm(c, "attn.q_norm", split(0)), pe));
+            auto k            = round_bf16(c, Rope::apply_rope(&rope_ctx, norm(c, "attn.k_norm", split(1)), pe));
+            auto v            = ggml_cont(c, ggml_permute(c, split(2), 0, 2, 1, 3));
+#endif
+            q = round_bf16(c, ggml_scale(c, q, query_scale));
+            y = ggml_flash_attn_ext(c, q, ggml_cast(c, k, GGML_TYPE_F16), ggml_cast(c, v, GGML_TYPE_F16),
+                                    attention_mask, 1.f / std::sqrt(float(config_.head_width)), 0.f, 0.f);
+            ggml_ext_set_acc_precision(y, GGML_PREC_F32);
             y = project(c, "attn.proj_out", ggml_reshape_2d(c, y, config_.width, x->ne[1]));
             x = residual(x, norm(c, "attn_norm2", y), 1);
             y = modulate(norm(c, "mlp_norm1", x, image), 2);
@@ -206,7 +221,7 @@ namespace DFlow {
     public:
         explicit Model(const DFlowConfig& config)
             : config_(config) {
-            blocks["patch_embed"]         = std::make_shared<Projection>(config.channels, config.width);
+            blocks["patch_embed"]         = std::make_shared<Projection>(config.channels, config.width, true, true);
             blocks["time_embed.proj_in"]  = std::make_shared<Projection>(config.time_width, config.time_hidden);
             blocks["time_embed.proj_out"] = std::make_shared<Projection>(config.time_hidden, config.time_width);
             for (int i = 0; i < 2; ++i)
@@ -261,6 +276,9 @@ namespace DFlow {
             if (path == Path::Drop) {
                 auto skip = project(c, "tail_join.dropped_skip_proj", slice_channels(c, rows, 0, config_.width));
                 x         = round_bf16(c, ggml_add(c, x, skip));
+            }
+            if (suffix_mask != nullptr) {
+                GGML_ASSERT(suffix_mask->ne[0] == x->ne[1] && suffix_mask->ne[1] >= x->ne[1]);
             }
             x          = layers(c, "suffix", config_.suffix_depth, x, time, pe, query_scale, suffix_mask);
             x          = ggml_cont(c, ggml_view_2d(c, x, config_.width, latents->ne[1], x->nb[1], 0));
