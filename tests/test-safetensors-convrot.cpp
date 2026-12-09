@@ -114,6 +114,16 @@ namespace {
         return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     }
 
+    int32_t accumulation_precision(const ggml_tensor* tensor) {
+#ifdef SD_GGML_HAS_PREC_API
+        return ggml_prec_get_acc(tensor);
+#else
+        int32_t precision = GGML_PREC_DEFAULT;
+        memcpy(&precision, tensor->op_params, sizeof(precision));
+        return precision;
+#endif
+    }
+
     class InspectableLinear : public Linear {
     public:
         using Linear::Linear;
@@ -319,9 +329,7 @@ int main() {
     GGML_ASSERT(precise_output->op == GGML_OP_SCALE);
     ggml_tensor* precise_matmul = precise_output->src[0];
     GGML_ASSERT(precise_matmul != nullptr && precise_matmul->op == GGML_OP_MUL_MAT);
-    int32_t precision = GGML_PREC_DEFAULT;
-    memcpy(&precision, precise_matmul->op_params, sizeof(precision));
-    GGML_ASSERT(precision == GGML_PREC_F32);
+    GGML_ASSERT(accumulation_precision(precise_matmul) == GGML_PREC_F32);
     GGML_ASSERT(precise_matmul->src[1]->op == GGML_OP_CONVROT);
     GGML_ASSERT(precise_matmul->src[1]->src[0]->op == GGML_OP_SCALE);
     GGML_ASSERT(precise_matmul->src[1]->src[0]->src[0] == precise_input);
@@ -355,9 +363,7 @@ int main() {
     GGML_ASSERT(dense_precise_output->op == GGML_OP_SCALE);
     ggml_tensor* dense_precise_matmul = dense_precise_output->src[0];
     GGML_ASSERT(dense_precise_matmul->op == GGML_OP_MUL_MAT);
-    int32_t dense_precision = GGML_PREC_DEFAULT;
-    memcpy(&dense_precision, dense_precise_matmul->op_params, sizeof(dense_precision));
-    GGML_ASSERT(dense_precision == GGML_PREC_F32);
+    GGML_ASSERT(accumulation_precision(dense_precise_matmul) == GGML_PREC_F32);
     ggml_tensor* dense_rotated = dense_precise_matmul->src[1];
     GGML_ASSERT(dense_rotated->op == GGML_OP_RESHAPE);
     GGML_ASSERT(dense_rotated->src[0]->op == GGML_OP_MUL_MAT);

@@ -343,6 +343,20 @@ static void ggml_backend_load_all_once() {
     });
 }
 
+ggml_backend_buffer_t sd_backend_cpu_buffer_from_ptr(void* ptr, size_t size) {
+    ggml_backend_load_all_once();
+    ggml_backend_dev_t device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!device) {
+        return nullptr;
+    }
+    ggml_backend_dev_props properties{};
+    ggml_backend_dev_get_props(device, &properties);
+    if (!properties.caps.buffer_from_host_ptr) {
+        return nullptr;
+    }
+    return ggml_backend_dev_buffer_from_host_ptr(device, ptr, size, size);
+}
+
 bool sd_backend_is(ggml_backend_t backend, const std::string& name) {
     if (!backend) {
         return false;

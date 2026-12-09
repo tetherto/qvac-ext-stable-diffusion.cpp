@@ -1,6 +1,7 @@
 #include "core/ggml_extend.h"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -749,6 +750,15 @@ ggml_tensor* ggml_ext_zeros(ggml_context* ctx,
                             int64_t ne2,
                             int64_t ne3) {
     return ggml_ext_full(ctx, 0.f, ne0, ne1, ne2, ne3);
+}
+
+ggml_tensor* ggml_ext_causal_mask(ggml_context* ctx, int64_t sequence) {
+#ifdef SD_GGML_HAS_TRI
+    auto values = ggml_ext_full(ctx, -std::numeric_limits<float>::infinity(), sequence, sequence, 1, 1);
+    return ggml_tri(ctx, values, GGML_TRI_TYPE_UPPER);
+#else
+    return ggml_diag_mask_inf(ctx, ggml_ext_zeros(ctx, sequence, sequence, 1, 1), 0);
+#endif
 }
 
 ggml_tensor* ggml_ext_zeros_like(ggml_context* ctx,

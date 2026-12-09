@@ -241,6 +241,8 @@ ggml_tensor* ggml_ext_zeros(ggml_context* ctx,
                             int64_t ne2,
                             int64_t ne3);
 
+ggml_tensor* ggml_ext_causal_mask(ggml_context* ctx, int64_t sequence);
+
 ggml_tensor* ggml_ext_zeros_like(ggml_context* ctx,
                                  ggml_tensor* x);
 

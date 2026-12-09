@@ -701,6 +701,12 @@ void log_printf(sd_log_level_t level, const char* file, int line, const char* fo
     sd_log_dispatch(level, origin, message);
 }
 
+void sd_init_ggml_logging() {
+#if SD_FORWARD_GGML_LOG
+    ggml_log_set(sd_ggml_log_callback, nullptr);
+#endif
+}
+
 void sd_ggml_log_callback(ggml_log_level level, const char* text, void*) {
     sd_log_level_t sd_level = SD_LOG_VERBOSE;
     switch (level) {
