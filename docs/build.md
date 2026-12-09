@@ -55,6 +55,12 @@ point to the matching source tree for private headers. The installed library
 must use the same ABI settings as sd.cpp, including `GGML_MAX_NAME`.
 Set `SD_USE_UPSTREAM_GGML=ON` as well if the installed package is upstream GGML.
 
+For embedding in a process with a shared GGML runtime, set
+`SD_FORWARD_GGML_LOG=OFF` to preserve the host's global GGML log callback.
+Standalone builds default to forwarding GGML messages to the diffusion logger.
+CPU backends may be loaded dynamically; mapped model buffers are obtained
+through the registered CPU device rather than direct CPU-library symbols.
+
 The GPU backend flags below (`-DSD_METAL=ON`, `-DSD_CUDA=ON`, ...) configure
 the bundled ggml build. For system ggml, enable the corresponding backends
 when building that dependency.

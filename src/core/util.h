@@ -89,6 +89,7 @@ void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float 
 bool sd_abort_requested();
 
 void log_printf(sd_log_level_t level, const char* file, int line, const char* format, ...);
+void sd_init_ggml_logging();
 void sd_ggml_log_callback(ggml_log_level level, const char* text, void*);
 
 ggml_type sd_type_to_ggml_type(sd_type_t sdtype);

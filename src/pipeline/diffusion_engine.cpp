@@ -1017,7 +1017,7 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
         sampler_rng = rng;
     }
 
-    ggml_log_set(sd_ggml_log_callback, nullptr);
+    sd_init_ggml_logging();
 
     model_manager = std::make_shared<ModelManager>();
     model_manager->set_n_threads(n_threads);

@@ -299,7 +299,7 @@ public:
                     out     = ggml_mul_mat(ctx->ggml_ctx, w, rotated);
                 }
                 if (force_prec_f32) {
-                    ggml_mul_mat_set_prec(out, GGML_PREC_F32);
+                    ggml_ext_set_acc_precision(out, GGML_PREC_F32);
                 }
                 ggml_set_name(out, (prefix + "trace.convrot.post_q8_gemm").c_str());
                 if (scale != 1.f) {
