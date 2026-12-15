@@ -354,6 +354,11 @@ def compress_weights(mlmodel, precision, palette_mode, kmeans_workers, bits=None
     return mlmodel
 
 
+def unet_description(out, precision):
+    """Names the artifact, not the source folder: a compiled model keeps its description in its metadata."""
+    return f"UNet {Path(out).stem} ({precision}) for sd-cli --coreml-diffusion"
+
+
 COMPUTE_UNITS_ENV = {"CPU_AND_NE": "cpu_ne", "CPU_AND_GPU": "cpu_gpu"}
 
 
@@ -551,7 +556,7 @@ def main():
             mlmodel.save(str(parts_dir / f"{function_name(width, height)}.mlpackage"))
             checks.append((function_name(width, height), inputs, reference))
         else:
-            mlmodel.short_description = f"UNet {Path(args.unet).resolve()} ({args.precision}) for sd-cli --coreml-diffusion"
+            mlmodel.short_description = unet_description(args.out, args.precision)
             mlmodel.save(args.out)
             checks.append((None, inputs, reference))
         # coremltools keeps a temporary package per model in memory (several GB for SDXL) until it is released.

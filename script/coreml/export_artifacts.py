@@ -39,8 +39,8 @@ Run on a Mac with the CoreML toolchain:
 Measured with these artifacts (512x512, warm, mean of 3 images; see docs/coreml.md):
   SDXS on iPhone 16, UNet + decoder on the ANE: 105 ms per image (ggml Metal: 1,758 ms).
   SD 2.1-base on an M2, UNet + decoder on the ANE: 7.5 s per image at 20 steps (ggml Metal, SD 2.1: 60 s).
-  SD-Turbo on an M4, 4 steps, UNet + decoder on the ANE: 775 ms per image (ggml Metal: 2,873 ms).
-  SD-Turbo on an M3 Ultra, 4 steps, UNet on the GPU, decoder on CoreML: 272 ms per image (ggml Metal: 1,138 ms).
+  SD-Turbo on an M4, 4 steps, UNet + decoder on the ANE: 794 ms per image (ggml Metal: 2,860 ms).
+  SD-Turbo on an M3 Ultra, 4 steps, UNet on the GPU, decoder on CoreML: 272 ms per image (ggml Metal: 1,134 ms).
   SDXL on an M2 Air at 768x768, UNet + decoder on the ANE: 26 s per image at 20 steps (ggml Metal, Q8_0: 162-232 s).
 """
 

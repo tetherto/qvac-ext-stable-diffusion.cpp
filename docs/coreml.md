@@ -182,18 +182,21 @@ The Metal numbers above come from an sd-cli built from the 2026-03-01 branch, me
 
 [SD-Turbo](https://huggingface.co/stabilityai/sd-turbo) is SD 2.1 distilled to 1-4 steps without CFG, at 512x512. Its UNet has the SD 2.1 architecture and predicts epsilon, which the export records, so no `--prediction` is needed. Without CFG the UNet is exported for batch 1.
 
+Pass SD-Turbo's own sampler: its scheduler config asks for Euler with trailing timesteps, which at 4 steps runs the UNet at t = 999, 749, 499 and 249. sd.cpp's `simple` scheduler gives the same timesteps; SD 2.x's default (Euler ancestral with the discrete schedule) runs it at 999, 666, 333 and 0 and adds noise between steps. At 1 step both run t = 999 only and give the same image.
+
 ```bash
 python script/coreml/export_artifacts.py --out artifacts --models sdturbo --sd-cli build/bin/sd-cli
 build/bin/sd-cli -m artifacts/sdturbo-Q8_0.gguf --coreml-diffusion artifacts/sdturbo_unet_p8.mlmodelc \
-       --taesd artifacts/taesd.safetensors --coreml-tae artifacts/taesd_decoder.mlmodelc --cfg-scale 1 --steps 4 -p "portrait of a lovely cat"
+       --taesd artifacts/taesd.safetensors --coreml-tae artifacts/taesd_decoder.mlmodelc --cfg-scale 1 --steps 4 \
+       --sampling-method euler --scheduler simple -p "portrait of a lovely cat"
 ```
 
-Measured with `sd-bench` on a Mac mini (M4, 16 GB, macOS 15.3) and a Mac Studio (M3 Ultra, 60-core GPU, macOS 26.7): 512x512, CFG 1, TAESD as the decoder, mean of 3 warm images. It has not been measured on an iPhone yet.
+Measured with `sd-bench` on a Mac mini (M4, 16 GB, macOS 15.3) and a Mac Studio (M3 Ultra, 60-core GPU, macOS 26.7): 512x512, CFG 1, Euler with trailing timesteps, TAESD as the decoder, mean of 3 warm images. It has not been measured on an iPhone yet.
 
 | SD-Turbo | M4, 1 step | M4, 4 steps | M3 Ultra, 1 step | M3 Ultra, 4 steps |
 | --- | --- | --- | --- | --- |
-| All ggml Metal (Q8_0) | 1,116 ms | 2,873 ms | 461 ms | 1,138 ms |
-| `sdturbo_unet_p8` on the ANE, TAESD on CoreML | 231 ms (4.8x faster) | 775 ms (3.7x faster) | 241 ms | 851 ms |
+| All ggml Metal (Q8_0) | 1,116 ms | 2,860 ms | 461 ms | 1,134 ms |
+| `sdturbo_unet_p8` on the ANE, TAESD on CoreML | 231 ms (4.8x faster) | 794 ms (3.6x faster) | 241 ms | 849 ms |
 | `sdturbo_unet_fp16` on the GPU (`cpu_gpu`), TAESD on CoreML | 328 ms | 1,084 ms | 91 ms (5.1x faster) | 272 ms (4.2x faster) |
 
 One UNet call:
@@ -206,23 +209,23 @@ One UNet call:
 | `sdturbo_unet_fp16` on the GPU | 252 ms | 60 ms |
 | `sdturbo_unet_p8` on the GPU | 740 ms | 150 ms |
 
-The ANE costs about the same on both Macs, while the GPU follows its core count. So the ANE is the place for the UNet on an M4 (and, by the SD 2.1-base numbers above, on an iPhone), and the GPU on a Max or Ultra: use `sdturbo_unet_p8` with the default compute units on the first, and `sdturbo_unet_fp16` with `SD_COREML_COMPUTE_UNITS=cpu_gpu` on the second. Keep the palettized UNet off the GPU, where it is 2.5-3x slower than fp16. The tiny decoder takes 480 ms (M4) or 210 ms (M3 Ultra) on Metal and 10 ms on CoreML.
+The ANE costs about the same on both Macs, while the GPU follows its core count. So on the M4 the ANE is the place for the UNet, and on the M3 Ultra the GPU: use `sdturbo_unet_p8` with the default compute units on the first, and `sdturbo_unet_fp16` with `SD_COREML_COMPUTE_UNITS=cpu_gpu` on the second. Other chips are not measured; on an iPhone, whether `sdturbo_unet_p8` loads, runs on the ANE and fits the app's memory limit is still to be checked with [examples/ios-bench](../examples/ios-bench/README.md). Keep the palettized UNet off the GPU, where it is 2.5-3x slower than fp16. The tiny decoder takes 480 ms (M4) or 210 ms (M3 Ultra) on Metal and 10 ms on CoreML.
 
 The first load compiles the UNet for the ANE (12-24 s); later loads take 0.3 s, for the fp16 export as well. On the GPU the first load takes 1.5-6 s and later ones 0.3-0.6 s.
 
 #### Weights
 
-A distilled model has few steps to average weight error out, so SD-Turbo needs more bits than SD 2.1-base. PSNR of the final image against ggml Metal with F16 weights on the same Mac, mean of the three `sd-bench` prompts:
+A distilled model has few steps to average weight error out, so SD-Turbo needs more bits than SD 2.1-base. PSNR of the final image against ggml Metal with F16 weights on the same Mac, mean of the three `sd-bench` prompts; 1 step on both Macs, 4 steps on the M3 Ultra:
 
 | SD-Turbo UNet | Size | 1 step | 4 steps |
 | --- | --- | --- | --- |
-| ggml Metal, Q8_0 GGUF | 2.3 GB (whole model) | 29.5 dB | 28.5 dB |
-| CoreML fp16, on the GPU | 1.6 GB | 51.4-51.6 dB | 48.9-49.1 dB |
-| CoreML fp16, on the ANE | 1.6 GB | 39.8-40.4 dB | 35.3-36.2 dB |
-| CoreML `p8`, on the ANE | 827 MB | 30.7-30.8 dB | 28.7-28.8 dB |
-| CoreML `p6`, on the ANE (M3 Ultra only) | 622 MB | 21.1 dB | 21.1 dB |
+| ggml Metal, Q8_0 GGUF | 2.3 GB (whole model) | 29.5 dB | 23.8 dB |
+| CoreML fp16, on the GPU | 1.6 GB | 51.4-51.6 dB | 45.4 dB |
+| CoreML fp16, on the ANE | 1.6 GB | 39.8-40.4 dB | 32.7 dB |
+| CoreML `p8`, on the ANE | 827 MB | 30.7-30.8 dB | 24.5 dB |
+| CoreML `p6`, on the ANE (M3 Ultra only) | 622 MB | 21.1 dB | not measured |
 
-`p8` differs from fp16 as much as the Q8_0 GGUF does and is half the size of fp16, so it is the ANE artifact. `p6`, the SD 2.1-base choice, still gives a valid image with the same composition, but details change (the text on a billboard comes out different); use it only when the 200 MB matter. `w8b` (851 MB) did not compile for the ANE on the M3 Ultra: each load took 60-137 s and then ran on the CPU. The fp16 export runs on the ANE of both Macs; whether a 1.6 GB UNet compiles for the ANE on an iPhone is not tested.
+`p8` differs from fp16 as much as the Q8_0 GGUF does and is half the size of fp16, so it is the ANE artifact. Without the fresh noise of Euler ancestral, each of the 4 steps carries the previous steps' error forward, so the 4-step numbers are lower than the 1-step ones; the billboard prompt is the lowest (21 dB for Q8_0, 17 dB for `p8`), where the posters on the billboard change while the scene and its text stay. `p6`, the SD 2.1-base choice, still gives a valid image with the same composition, but details change (the text on a billboard comes out different); use it only when the 200 MB matter. `w8b` (851 MB) did not compile for the ANE on the M3 Ultra: each load took 60-137 s and then ran on the CPU. The fp16 export runs on the ANE of both Macs; whether a 1.6 GB UNet compiles for the ANE on an iPhone is not tested.
 
 #### Attention
 

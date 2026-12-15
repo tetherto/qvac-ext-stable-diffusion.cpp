@@ -27,6 +27,8 @@ on:
         "examples/server/frontend",
         "examples/server/frontend/**",
         "examples/server/recipes/*.json",
+        "script/coreml/**",
+        "tests/coreml/make_fixtures.py",
         "start-server.sh",
         "start-server.bat",
       ]
@@ -48,6 +50,8 @@ on:
         "examples/server/frontend",
         "examples/server/frontend/**",
         "examples/server/recipes/*.json",
+        "script/coreml/**",
+        "tests/coreml/make_fixtures.py",
         "start-server.sh",
         "start-server.bat",
       ]

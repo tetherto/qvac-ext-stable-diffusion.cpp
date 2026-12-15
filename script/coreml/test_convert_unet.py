@@ -17,6 +17,7 @@ from diffusers import UNet2DConditionModel
 from diffusers.models.attention_processor import Attention, AttnProcessor2_0
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import convert_tae_decoder  # noqa: E402
 import convert_unet  # noqa: E402
 
 TOL = convert_unet.REWRITE_TOLERANCE
@@ -177,6 +178,12 @@ class UNetParity(unittest.TestCase):
 
     def test_fp16_leaves_weights_uncompressed(self):
         self.assertEqual(palette_sizes(convert_unet.compress_weights(converted_conv(), "fp16", "kmeans", 1)), [])
+
+    def test_descriptions_name_the_artifact_without_the_source_path(self):
+        unet = convert_unet.unet_description("/Users/someone/artifacts/sdturbo_unet_p8.mlpackage", "p8")
+        decoder = convert_tae_decoder.decoder_description("/Users/someone/artifacts/taesd_decoder.mlpackage")
+        self.assertEqual(unet, "UNet sdturbo_unet_p8 (p8) for sd-cli --coreml-diffusion")
+        self.assertEqual(decoder, "Tiny autoencoder decoder taesd_decoder for sd-cli --coreml-tae")
 
     def test_non_finite_output_names_the_compute_units_to_avoid(self):
         finite = torch.zeros(1, 4, 8, 8).numpy()
