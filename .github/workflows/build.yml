@@ -246,8 +246,9 @@ jobs:
             build-args: |
               CUDA_VERSION=13.0.0
               UBUNTU_VERSION=24.04
-              CUDA_ARCHITECTURES=121
+              CUDA_ARCHITECTURES=121a-real
               GGML_CUDA_FA_ALL_QUANTS=ON
+              GGML_CUDA_H3_FLASH_ATTN=ON
               GGML_CUDA_ENABLE_DYNAMIC_CPU_BACKENDS=OFF
 
     env:
@@ -410,7 +411,7 @@ jobs:
           build/bin/test-coreml build/coreml-fixtures
 
       - name: Converter parity tests
-        run: venv/bin/python -m unittest script/coreml/test_convert_unet.py script/coreml/test_export_artifacts.py
+        run: venv/bin/python -m unittest script/coreml/test_convert_unet.py script/coreml/test_export_artifacts.py script/coreml/test_export_qwen_image_21.py
 
   windows-latest-cmake:
     runs-on: windows-2022

@@ -82,6 +82,32 @@ class Flux2CoreMLIntegrationTest(unittest.TestCase):
             self.assertNotEqual(completed.returncode, 0)
             self.assertIn("could not be loaded", log)
 
+    @unittest.skipUnless(os.environ.get("SDCPP_TEST_FLUX2_REFERENCE_IMAGE"),
+                         "set SDCPP_TEST_FLUX2_REFERENCE_IMAGE to test reference request validation")
+    def test_unsupported_reference_requests_fail_before_sampling(self):
+        reference = Path(os.environ["SDCPP_TEST_FLUX2_REFERENCE_IMAGE"]).resolve()
+        self.assertTrue(reference.is_file())
+        cases = (
+            (["--img-cfg-scale", "1.5"], "reference editing requires image CFG scale 1"),
+            (["--hires", "--hires-width", "1536"], "does not support changing resolution in the hires pass"),
+            (["--ref-image", str(reference)], "requires one reference image"),
+            (["--ref-image-args", "ref_index_mode=decrease"], "requires one reference image"),
+        )
+        env = os.environ.copy()
+        env["SDCPP_FLUX2_COREML_MODEL"] = str(self.paths["SDCPP_TEST_FLUX2_COREML"])
+        env["SD_COREML_LOAD_ON_DEMAND"] = "1"
+        for options, message in cases:
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "image.png"
+                command = self.command(output) + ["--ref-image", str(reference), *options]
+                completed = subprocess.run(command, cwd=ROOT, env=env,
+                                           capture_output=True, text=True, timeout=120)
+                log = completed.stdout + completed.stderr
+                self.assertNotEqual(completed.returncode, 0, log[-4000:])
+                self.assertIn(message, log)
+                self.assertNotIn("Using Core ML FLUX.2 denoiser", log)
+                self.assertFalse(output.exists())
+
     def test_lora_requests_fail_before_application(self):
         for mode in ("immediately", "at_runtime", "auto"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:

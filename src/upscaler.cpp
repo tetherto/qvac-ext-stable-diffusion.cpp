@@ -64,7 +64,7 @@ sd::Tensor<float> UpscalerGGML::compute(const sd::Tensor<float>& input_tensor) {
 bool UpscalerGGML::load_from_file(const std::string& esrgan_path,
                                   int n_threads) {
     sd::ParallelScope tensor_scope(&tensor_executor);
-    ggml_log_set(sd_ggml_log_callback, nullptr);
+    sd_init_ggml_logging();
 
     std::string error;
     if (!backend_manager.init(backend_spec.c_str(),

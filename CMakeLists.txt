@@ -84,6 +84,7 @@ endif()
 #
 
 # general
+option(SD_FORWARD_GGML_LOG "sd: forward the process-wide GGML logger to diffusion" ON)
 option(SD_BUILD_TESTS                "sd: build tests"    OFF)
 option(SD_BUILD_EXAMPLES             "sd: build examples" ${SD_STANDALONE})
 option(SD_WEBP                       "sd: enable WebP image I/O support" ${SD_WEBP_DEFAULT})
@@ -260,7 +261,8 @@ if(SD_COREML)
     enable_language(OBJC OBJCXX)
     list(APPEND SD_LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/flux_coreml.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_unet.mm"
-                               "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_tae.mm"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_image_decoder.mm"
+                               "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_image_coreml.mm"
                                "${CMAKE_CURRENT_SOURCE_DIR}/src/coreml_te.mm")
 endif()
 
@@ -395,10 +397,12 @@ target_include_directories(${SD_LIB} PUBLIC include)
 target_include_directories(${SD_LIB} PRIVATE src src/core)
 target_include_directories(${SD_LIB} PUBLIC thirdparty)
 target_compile_features(${SD_LIB} PUBLIC c_std_11 cxx_std_17)
+set_property(SOURCE src/core/util.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    SD_FORWARD_GGML_LOG=$<BOOL:${SD_FORWARD_GGML_LOG}>)
 
 if(SD_COREML)
     target_compile_definitions(${SD_LIB} PRIVATE SD_USE_COREML)
-    set_source_files_properties(src/flux_coreml.mm src/coreml_unet.mm src/coreml_tae.mm src/coreml_te.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_source_files_properties(src/flux_coreml.mm src/coreml_unet.mm src/coreml_image_decoder.mm src/qwen_image_coreml.mm src/coreml_te.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(${SD_LIB} PRIVATE "-framework CoreML" "-framework Foundation" "-framework Accelerate")
 endif()
 

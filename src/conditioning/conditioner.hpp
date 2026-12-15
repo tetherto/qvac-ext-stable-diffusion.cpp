@@ -2029,7 +2029,7 @@ struct LLMEmbedder : public Conditioner {
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<LLM::LLMRunner> llm;
     // coreml_te_path (FLUX.2-klein, --coreml-te): the Qwen3 text encoder as CoreML chunks, whose ggml weights are
-    // then not loaded. With SD_COREML_LOAD_ON_DEMAND=1 the chunks are loaded for each encode and released after
+    // then not loaded. In on-demand mode the chunks are loaded for each encode and released after
     // it, so they are never resident together with the CoreML denoiser (needed on iOS, about 2 GB less on a Mac).
     std::string coreml_te_path;
     bool coreml_te_on_demand = false;
@@ -2045,7 +2045,8 @@ struct LLMEmbedder : public Conditioner {
                 bool enable_vision                                  = false,
                 std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                 const TokenizerConfig& tokenizers                   = {},
-                const char* coreml_te_path                          = nullptr)
+                const char* coreml_te_path                          = nullptr,
+                bool coreml_load_on_demand                          = false)
         : version(version) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
             if (sd_version_is_lens(version)) {
@@ -2121,7 +2122,7 @@ struct LLMEmbedder : public Conditioner {
                 }
             }
         }
-        setup_coreml_text_encoder(coreml_te_path);
+        setup_coreml_text_encoder(coreml_te_path, coreml_load_on_demand);
     }
 
     ~LLMEmbedder() override {
@@ -2139,7 +2140,7 @@ struct LLMEmbedder : public Conditioner {
 #endif
     }
 
-    void setup_coreml_text_encoder(const char* path) {
+    void setup_coreml_text_encoder(const char* path, [[maybe_unused]] bool load_on_demand) {
         if (path == nullptr || path[0] == '\0')
             return;
         if (version != VERSION_FLUX2_KLEIN) {
@@ -2147,9 +2148,8 @@ struct LLMEmbedder : public Conditioner {
             return;
         }
 #ifdef SD_USE_COREML
-        coreml_te_path            = path;
-        const char* on_demand     = std::getenv("SD_COREML_LOAD_ON_DEMAND");
-        coreml_te_on_demand       = on_demand && std::strcmp(on_demand, "1") == 0;
+        coreml_te_path      = path;
+        coreml_te_on_demand = load_on_demand;
         if (!coreml_te_on_demand) {
             std::string error;
             coreml_te = coreml_te_open(coreml_te_path, &error);

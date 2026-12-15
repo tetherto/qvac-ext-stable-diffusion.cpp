@@ -299,7 +299,7 @@ public:
                     out     = ggml_mul_mat(ctx->ggml_ctx, w, rotated);
                 }
                 if (force_prec_f32) {
-                    ggml_mul_mat_set_prec(out, GGML_PREC_F32);
+                    ggml_ext_set_acc_precision(out, GGML_PREC_F32);
                 }
                 ggml_set_name(out, (prefix + "trace.convrot.post_q8_gemm").c_str());
                 if (scale != 1.f) {
@@ -662,22 +662,36 @@ public:
             forward_params.conv2d.circular_x = ctx->circular_x_enabled;
             forward_params.conv2d.circular_y = ctx->circular_y_enabled;
             forward_params.conv2d.scale      = scale;
+            forward_params.conv2d.pointwise_as_linear = ctx->pointwise_conv_as_linear;
+            forward_params.conv2d.supports            = ggml_ext_backend_op_support(ctx->backend);
             return ctx->weight_adapter->forward_with_lora(ctx->ggml_ctx, ctx->backend, x, w, b, prefix, forward_params);
         }
-        return ggml_ext_conv_2d(ctx->ggml_ctx,
-                                x,
-                                w,
-                                b,
-                                stride.second,
-                                stride.first,
-                                padding.second,
-                                padding.first,
-                                dilation.second,
-                                dilation.first,
-                                ctx->conv2d_direct_enabled,
-                                ctx->circular_x_enabled,
-                                ctx->circular_y_enabled,
-                                scale);
+        return ggml_ext_conv_2d_routed(ctx->ggml_ctx,
+                                       x,
+                                       w,
+                                       b,
+                                       stride.second,
+                                       stride.first,
+                                       padding.second,
+                                       padding.first,
+                                       dilation.second,
+                                       dilation.first,
+                                       ctx->conv2d_direct_enabled,
+                                       ctx->circular_x_enabled,
+                                       ctx->circular_y_enabled,
+                                       scale,
+                                       ctx->pointwise_conv_as_linear,
+                                       ggml_ext_backend_op_support(ctx->backend));
+    }
+
+    bool runs_as_linear(GGMLRunnerContext* ctx) {
+        return ctx->conv2d_direct_enabled && !ctx->weight_adapter && scale == 1.f &&
+               ggml_ext_conv_2d_is_pointwise(params["weight"], stride.second, stride.first, padding.second, padding.first) &&
+               ctx->pointwise_conv_as_linear;
+    }
+
+    ggml_tensor* forward_tokens(GGMLRunnerContext* ctx, ggml_tensor* tokens) {
+        return ggml_ext_conv_2d_pointwise_tokens(ctx->ggml_ctx, tokens, params["weight"], bias ? params["bias"] : nullptr);
     }
 };
 

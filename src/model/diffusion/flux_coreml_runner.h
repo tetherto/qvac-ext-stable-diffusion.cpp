@@ -81,11 +81,15 @@ inline bool capture_flux_call(const char* directory, const DiffusionParams& para
     return static_cast<bool>(file);
 }
 
+inline const char* flux_coreml_model_path(const char* path) {
+    return path && path[0] != '\0' ? path : std::getenv("SDCPP_FLUX2_COREML_MODEL");
+}
+
 // Keep the native runner for model metadata and the normal GGML path. When a
 // sidecar is selected, its weights are excluded from model-manager registration.
 struct FluxCoreMLRunner : public Flux::FluxRunner {
     bool coreml_requested = false;
-    // SD_COREML_LOAD_ON_DEMAND=1: open the CoreML model when denoising starts and close it when the generation
+    // Open the CoreML model when denoising starts and close it when the generation
     // ends, so it is never resident together with the text encoder. iOS counts Neural Engine weights against
     // the app's memory limit, which the 8-bit FLUX.2-klein chunks (about 4 GB) and Qwen3 (2.4 GB) exceed together.
     bool load_on_demand = false;
@@ -100,20 +104,19 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
                      SDVersion version                            = VERSION_FLUX,
                      std::shared_ptr<RunnerWeightManager> manager = nullptr,
                      const char* model_args                       = nullptr,
-                     const char* coreml_model_path                = nullptr)
+                     const char* coreml_model_path                = nullptr,
+                     [[maybe_unused]] bool coreml_load_on_demand  = false)
         : Flux::FluxRunner(backend, tensors, prefix, version, manager, model_args) {
         // coreml_diffusion_path (--coreml-diffusion); SDCPP_FLUX2_COREML_MODEL is the older way to pass it.
-        const char* path = coreml_model_path && coreml_model_path[0] != '\0' ? coreml_model_path
-                                                                            : std::getenv("SDCPP_FLUX2_COREML_MODEL");
+        const char* path = flux_coreml_model_path(coreml_model_path);
         coreml_requested = path && path[0] != '\0';
         if (coreml_requested && version != VERSION_FLUX2_KLEIN) {
             LOG_ERROR("the Core ML FLUX denoiser (coreml_diffusion_path) only supports FLUX.2-klein");
         }
 #ifdef SD_USE_COREML
         else if (coreml_requested) {
-            coreml_path               = path;
-            const char* on_demand_env = std::getenv("SD_COREML_LOAD_ON_DEMAND");
-            load_on_demand            = on_demand_env && std::strcmp(on_demand_env, "1") == 0;
+            coreml_path    = path;
+            load_on_demand = coreml_load_on_demand;
             if (load_on_demand) {
                 if (std::filesystem::exists(coreml_path))
                     LOG_INFO("Core ML FLUX.2 denoiser loads on demand: %s", path);
@@ -189,7 +192,6 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
             if ((!coreml && !(load_on_demand && measure_mode_enabled())) || weight_adapter || !params.x || params.x->empty() ||
                 !params.timesteps || !params.context ||
                 (params.c_concat && !params.c_concat->empty()) ||
-                (params.ref_latents && !params.ref_latents->empty()) ||
                 (extra && extra->skip_layers && !extra->skip_layers->empty()) ||
                 (extra && extra->pulid_id && !extra->pulid_id->empty())) {
                 LOG_ERROR("Core ML FLUX.2 denoiser received unsupported inputs");
@@ -204,13 +206,23 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
                 return true;
             };
             const auto* guidance_tensor = extra ? extra->guidance : nullptr;
-            FluxCoreMLTensor latent{}, timesteps{}, context{}, pooled{}, guidance{};
+            const sd::Tensor<float>* reference_tensor = nullptr;
+            if (params.ref_image_params.pass_to_dit && params.ref_latents && !params.ref_latents->empty()) {
+                if (params.ref_latents->size() != 1 ||
+                    params.ref_image_params.ref_index_mode == Rope::RefIndexMode::DECREASE) {
+                    LOG_ERROR("Core ML FLUX.2 requires one reference image with fixed or increasing reference positions");
+                    return {};
+                }
+                reference_tensor = &params.ref_latents->front();
+            }
+            FluxCoreMLTensor latent{}, timesteps{}, context{}, pooled{}, guidance{}, reference{};
             const bool has_pooled   = params.y && !params.y->empty();
             const bool has_guidance = guidance_tensor && !guidance_tensor->empty();
             if (!read_input(params.x, latent) || !read_input(params.timesteps, timesteps) ||
                 !read_input(params.context, context) ||
                 (has_pooled && !read_input(params.y, pooled)) ||
-                (has_guidance && !read_input(guidance_tensor, guidance))) {
+                (has_guidance && !read_input(guidance_tensor, guidance)) ||
+                (reference_tensor && !read_input(reference_tensor, reference))) {
                 LOG_ERROR("Core ML FLUX.2 denoiser requires float32 inputs of rank <= 4");
                 return {};
             }
@@ -221,7 +233,8 @@ struct FluxCoreMLRunner : public Flux::FluxRunner {
             if (!flux_coreml_predict(coreml, latent, timesteps, context,
                                      has_pooled ? &pooled : nullptr,
                                      has_guidance ? &guidance : nullptr,
-                                     output.data(), &error)) {
+                                     output.data(), &error,
+                                     reference_tensor ? &reference : nullptr)) {
                 LOG_ERROR("Core ML FLUX.2 prediction failed: %s", error.c_str());
                 return {};
             }

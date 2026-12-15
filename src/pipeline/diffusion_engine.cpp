@@ -1,5 +1,6 @@
 #include "model/diffusion/coreml_unet_runner.h"
 #include "model/diffusion/flux_coreml_runner.h"
+#include "model/diffusion/qwen_image_2_1_coreml_runner.hpp"
 #include "diffusion_engine.h"
 
 #include <algorithm>
@@ -964,6 +965,7 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
         return false;
     }
     flash_attn_by_backend.clear();
+    flash_attn_action_by_backend.clear();
     conv2d_direct_by_backend.clear();
     flux2_metal_vae_conv2d_by_backend.clear();
     conv3d_direct_by_backend.clear();
@@ -1015,7 +1017,7 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
         sampler_rng = rng;
     }
 
-    ggml_log_set(sd_ggml_log_callback, nullptr);
+    sd_init_ggml_logging();
 
     model_manager = std::make_shared<ModelManager>();
     model_manager->set_n_threads(n_threads);
@@ -1174,11 +1176,17 @@ bool StableDiffusionGGML::build_core_runners() {
             return false;
         }
     }
-    const bool flux_takes_coreml = coreml_flux_model && coreml_flux_model->is_coreml_requested();
+    auto coreml_qwen_model = std::dynamic_pointer_cast<QwenImage21CoreMLRunner>(diffusion_model);
+    if (coreml_qwen_model && coreml_qwen_model->is_coreml_requested() && !coreml_qwen_model->is_coreml_ready()) {
+        LOG_ERROR("Core ML Qwen-Image-2.1 denoiser was requested but could not be loaded");
+        return false;
+    }
+    const bool flux_takes_coreml = (coreml_flux_model && coreml_flux_model->is_coreml_requested()) ||
+                                   (coreml_qwen_model && coreml_qwen_model->is_coreml_requested());
     if (strlen(SAFE_STR(config_->params.coreml_diffusion_path)) > 0 && !flux_takes_coreml) {
         auto coreml_unet = std::dynamic_pointer_cast<CoreMLUNetRunner>(diffusion_model);
         if (!coreml_unet) {
-            LOG_ERROR("coreml_diffusion_path supports SD 1.x/2.x and SDXL UNets (including SDXS) and FLUX.2-klein");
+            LOG_ERROR("coreml_diffusion_path supports SD 1.x/2.x and SDXL UNets (including SDXS), FLUX.2-klein and Qwen-Image-2.1");
             return false;
         }
         if (!coreml_unet->is_coreml_ready()) {
@@ -1291,6 +1299,22 @@ bool StableDiffusionGGML::build_extension_runners() {
     return true;
 }
 
+bool StableDiffusionGGML::flash_attention_on_backend(ggml_backend_t backend, FlashAttentionWorkload workload) {
+    const auto key = std::make_pair(backend, workload);
+    auto action    = flash_attn_action_by_backend.find(key);
+    if (action == flash_attn_action_by_backend.end()) {
+        action = flash_attn_action_by_backend.emplace(key, sd_flash_attention_auto_action(backend, workload)).first;
+    }
+    if (action->second != FlashAttentionAutoAction::measure) {
+        return action->second == FlashAttentionAutoAction::on;
+    }
+    auto measured = flash_attn_by_backend.find(backend);
+    if (measured == flash_attn_by_backend.end()) {
+        measured = flash_attn_by_backend.emplace(backend, sd_measure_flash_attention(backend, n_threads)).first;
+    }
+    return measured->second;
+}
+
 bool StableDiffusionGGML::flash_attention_for(SDBackendModule module) {
     const auto& params     = config_->params;
     const std::string mode = flash_attn_assignment.get(module);
@@ -1308,16 +1332,15 @@ bool StableDiffusionGGML::flash_attention_for(SDBackendModule module) {
             return module == SDBackendModule::DIFFUSION;
         }
     }
+    const FlashAttentionWorkload workload =
+        module == SDBackendModule::DIFFUSION ? FlashAttentionWorkload::denoiser : FlashAttentionWorkload::other;
     auto backends    = backend_manager.runtime_backends(module);
     bool enabled     = !backends.empty();
     bool any_enabled = false;
     for (auto backend : backends) {
-        auto it = flash_attn_by_backend.find(backend);
-        if (it == flash_attn_by_backend.end()) {
-            it = flash_attn_by_backend.emplace(backend, sd_probe_flash_attention(backend, n_threads)).first;
-        }
-        enabled     = enabled && it->second;
-        any_enabled = any_enabled || it->second;
+        const bool backend_enabled = flash_attention_on_backend(backend, workload);
+        enabled                    = enabled && backend_enabled;
+        any_enabled                = any_enabled || backend_enabled;
     }
     if (any_enabled && !enabled) {
         LOG_INFO("flash attention auto: %s -> off (compute devices disagree)", sd_backend_module_name(module));
@@ -1440,8 +1463,10 @@ bool StableDiffusionGGML::validate_and_load_runners() {
     }
     auto coreml_flux_model = std::dynamic_pointer_cast<FluxCoreMLRunner>(diffusion_model);
     auto coreml_unet_model = std::dynamic_pointer_cast<CoreMLUNetRunner>(diffusion_model);
+    auto coreml_qwen_model = std::dynamic_pointer_cast<QwenImage21CoreMLRunner>(diffusion_model);
     if ((coreml_flux_model && coreml_flux_model->is_coreml_requested()) ||
-        (coreml_unet_model && coreml_unet_model->is_coreml_requested())) {
+        (coreml_unet_model && coreml_unet_model->is_coreml_requested()) ||
+        (coreml_qwen_model && coreml_qwen_model->computes_prefix())) {
         ignore_tensors.insert("model.diffusion_model.");
     }
     ignore_tensors.insert("model.diffusion_model.__x0__");
@@ -2008,6 +2033,12 @@ bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_coun
     auto coreml_flux_model = std::dynamic_pointer_cast<FluxCoreMLRunner>(diffusion_model);
     if (!all_loras.empty() && coreml_flux_model && coreml_flux_model->is_coreml_requested()) {
         LOG_ERROR("LoRA requests are not supported by the Core ML FLUX.2 denoiser");
+        last_lora_apply_result = {false, false};
+        return false;
+    }
+    auto coreml_qwen_model = std::dynamic_pointer_cast<QwenImage21CoreMLRunner>(diffusion_model);
+    if (!all_loras.empty() && coreml_qwen_model && coreml_qwen_model->is_coreml_requested()) {
+        LOG_ERROR("LoRA requests are not supported by the Core ML Qwen-Image-2.1 denoiser");
         last_lora_apply_result = {false, false};
         return false;
     }

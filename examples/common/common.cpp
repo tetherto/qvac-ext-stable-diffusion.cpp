@@ -494,7 +494,7 @@ ArgOptions SDContextParams::get_options() {
          &taesd_path},
         {"",
          "--coreml-diffusion",
-         "path to the diffusion model as a CoreML model (.mlmodelc) or a folder of chunks, run on the Apple Neural Engine (SD 1.x/2.x and SDXL UNets, FLUX.2-klein; SD_COREML builds)",
+         "path to the diffusion model as a CoreML model (.mlmodelc) or a folder of chunks, run on the Apple Neural Engine (SD 1.x/2.x and SDXL UNets, FLUX.2-klein) or on Core ML's GPU (Qwen-Image-2.1: every step, or the steps after the first for a --no-prefix export; SD_COREML builds)",
          0,
          &coreml_diffusion_path},
         {"",
@@ -556,7 +556,8 @@ ArgOptions SDContextParams::get_options() {
          "--model-args",
          "extra model args, key=value list. Supports chroma_use_dit_mask, chroma_use_t5_mask, "
          "chroma_t5_mask_pad, qwen_image_zero_cond_t, qwen_image_2_1_prefix_cache, "
-         "qwen_image_2_1_prefix_cache_type (auto or a type name from --type)",
+         "qwen_image_2_1_prefix_cache_type (auto or a type name from --type), "
+         "qwen_image_2_1_coreml_decoder (Core ML decoder sidecar path)",
          (int)',',
          &model_args},
         {"",
@@ -837,7 +838,8 @@ ArgOptions SDContextParams::get_options() {
         {"",
          "--type",
          "weight type (examples: f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_K, q3_K, q4_K). "
-         "If not specified, the default is the type of the weight file",
+         "If not specified, the default is the type of the weight file. "
+         "One-dimensional tensors keep their type under a quantized --type; --tensor-type-rules matches still apply",
          on_type_arg},
         {"",
          "--rng",
@@ -1679,9 +1681,9 @@ ArgOptions SDGenerationParams::get_options() {
             return -1;
         }
         cache_mode = argv_to_utf8(index, argv);
-        if (cache_mode != "easycache" && cache_mode != "ucache" &&
+        if (cache_mode != "disabled" && cache_mode != "easycache" && cache_mode != "ucache" &&
             cache_mode != "dbcache" && cache_mode != "taylorseer" && cache_mode != "cache-dit" && cache_mode != "spectrum") {
-            fprintf(stderr, "error: invalid cache mode '%s', must be 'easycache', 'ucache', 'dbcache', 'taylorseer', 'cache-dit', or 'spectrum'\n", cache_mode.c_str());
+            fprintf(stderr, "error: invalid cache mode '%s', must be 'disabled', 'easycache', 'ucache', 'dbcache', 'taylorseer', 'cache-dit', or 'spectrum'\n", cache_mode.c_str());
             return -1;
         }
         return 1;
@@ -1869,7 +1871,7 @@ ArgOptions SDGenerationParams::get_options() {
          on_audio_arg},
         {"",
          "--cache-mode",
-         "caching method: 'easycache' (DiT), 'ucache' (UNET), 'dbcache'/'taylorseer'/'cache-dit' (DiT block-level), 'spectrum' (UNET/DiT Chebyshev+Taylor forecasting)",
+         "caching method: 'disabled', 'easycache' (DiT), 'ucache' (UNET), 'dbcache'/'taylorseer'/'cache-dit' (DiT block-level), 'spectrum' (UNET/DiT Chebyshev+Taylor forecasting)",
          on_cache_mode_arg},
         {"",
          "--cache-option",
@@ -3062,7 +3064,9 @@ sd_vid_gen_params_t SDGenerationParams::to_sd_vid_gen_params_t() {
     params.fps                       = fps;
     params.vace_strength             = vace_strength;
     params.vae_tiling_params         = vae_tiling_params;
-    params.cache                     = cache_params;
+    if (!cache_mode.empty() || !cache_option.empty()) {
+        params.cache = cache_params;
+    }
     params.hires.enabled             = hires_enabled;
     params.hires.upscaler            = resolved_hires_upscaler;
     params.hires.model_path          = hires_upscaler_model_path.empty() ? nullptr : hires_upscaler_model_path.c_str();

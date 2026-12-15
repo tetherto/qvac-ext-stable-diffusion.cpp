@@ -8,6 +8,11 @@ You can specify the model weight type using the `--type` parameter. The weights 
 - `q5_0` or `q5_1` for 5-bit integer quantization
 - `q4_0` or `q4_1` for 4-bit integer quantization
 
+With a quantized type, one-dimensional tensors such as GroupNorm and LayerNorm
+scales keep their stored type: at 4 bits they turn SD-Turbo images into noise.
+A `--tensor-type-rules` pattern that matches a one-dimensional tensor still applies.
+GGUF files made by older converters may still contain quantized norm scales.
+
 
 ### Memory Requirements of Stable Diffusion 1.x
 

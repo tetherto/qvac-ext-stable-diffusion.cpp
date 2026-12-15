@@ -112,11 +112,13 @@ bool sd_backend_supports_cuda_mma(ggml_backend_t backend);
 bool sd_backend_supports_hip_mma(ggml_backend_t backend);
 bool sd_backend_is_hip_gfx1151(ggml_backend_t backend);
 bool sd_backend_supports_conv_implicit_gemm(ggml_backend_t backend, bool conv3d);
+bool sd_backend_prefers_linear_pointwise_conv(ggml_backend_t backend);
 ggml_backend_buffer_t sd_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device,
                                                           void* ptr,
                                                           size_t size,
                                                           size_t max_tensor_size);
 ggml_backend_t sd_backend_cpu_init();
+ggml_backend_buffer_t sd_backend_cpu_buffer_from_ptr(void* ptr, size_t size);
 bool sd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads);
 void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled);
 void sd_backend_clear_buffer_cache(ggml_backend_t backend);
