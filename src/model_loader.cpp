@@ -1073,7 +1073,7 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
             std::unique_ptr<MmapWrapper> mmapped = MmapWrapper::create(file_path, writable_mmap);
             if (mmapped) {
                 uint8_t* mmap_data             = static_cast<uint8_t*>(mmapped->writable_data());
-                ggml_backend_buffer_t buf_mmap = ggml_backend_cpu_buffer_from_ptr(mmap_data, mmapped->size());
+                ggml_backend_buffer_t buf_mmap = sd_backend_cpu_buffer_from_ptr(mmap_data, mmapped->size());
                 if (buf_mmap) {
                     LOG_INFO("using mmap for '%s'", file_path.c_str());
                     fdata.mmbuffer = std::shared_ptr<struct ggml_backend_buffer>(buf_mmap, ggml_backend_buffer_free);

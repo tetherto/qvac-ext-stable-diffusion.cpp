@@ -74,3 +74,5 @@ sd_check_ggml_feature(SD_GGML_HAS_SAGE_ATTN ggml.h ggml_sage_attn)
 sd_check_ggml_feature(SD_GGML_HAS_ROPE_APPLY ggml.h ggml_rope_apply)
 sd_check_ggml_feature(SD_GGML_HAS_PREC_API ggml.h ggml_prec_set_acc)
 sd_check_ggml_feature(SD_GGML_HAS_SCHED_COMPUTE_CALLBACK ggml-backend.h ggml_backend_sched_set_compute_callback)
+
+sd_check_ggml_feature(SD_GGML_HAS_TRI ggml.h "ggml_tri\\(")

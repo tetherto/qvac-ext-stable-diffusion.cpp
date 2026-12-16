@@ -130,3 +130,16 @@ if(SD_COREML AND NOT SD_BUILD_SHARED_LIBS)
     target_link_libraries(test-coreml PRIVATE stable-diffusion)
     set_target_properties(test-coreml PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
+
+add_executable(test-cpu-host-buffer test_cpu_host_buffer.cpp)
+target_link_libraries(test-cpu-host-buffer PRIVATE stable-diffusion)
+add_test(NAME test-cpu-host-buffer COMMAND test-cpu-host-buffer)
+
+add_executable(test-causal-mask test_causal_mask.cpp)
+target_link_libraries(test-causal-mask PRIVATE stable-diffusion)
+add_test(NAME test-causal-mask COMMAND test-causal-mask)
+
+add_executable(test-ggml-log-owner test_ggml_log_owner.cpp)
+target_link_libraries(test-ggml-log-owner PRIVATE stable-diffusion)
+target_compile_definitions(test-ggml-log-owner PRIVATE SD_FORWARD_GGML_LOG=$<BOOL:${SD_FORWARD_GGML_LOG}>)
+add_test(NAME test-ggml-log-owner COMMAND test-ggml-log-owner)
