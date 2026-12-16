@@ -85,3 +85,35 @@ encoder/tokenizer/adapter, dinac3 VAE, resolution-dependent scheduling, guidance
 public image-generation tests and production memory-policy integration. The
 corresponding graph in Fabric is tracked by
 [qvac-fabric PR #762](https://github.com/tetherto/qvac-fabric/pull/762).
+
+## Runtime and sampled GPU memory (16 December 2026)
+
+All rows use the same DFlow v0.7 Q4_K artifact (120 compressed projection tensors), perfume prompt, 1120x1664 output, 50 steps and seed 7002. Times are synchronized generation after warmup, including sampling, transfers, denoising and VAE output conversion; initial loading, fixture validation, warmup and PNG saving are excluded. These are individual runs, not repeated benchmark averages.
+
+| Backend / system | Runtime mode | Generation (s) | Sampled peak GPU allocation (GiB) | Text / VAE companions |
+| --- | --- | ---: | ---: | --- |
+| CUDA / RTX 5090 | Strict rounding, per-route graph cache | 48.414 | 10.1133 | CUDA |
+| CUDA / RTX 5090 | Strict rounding, one graph, sequential residency, tiled VAE head | 52.335 | 3.0137 | CUDA |
+| Vulkan / Radeon 8060S | Exact BF16 cast fusion, per-route graph cache | 295.717 | 2.9801 | CPU |
+| Vulkan / Radeon 8060S | Relaxed rounding, one-graph cache | 256.964 | 2.4003 | CPU |
+| Metal / M3 Ultra | Exact BF16 cast fusion, per-route graph cache | 272.539 | 8.8921 | MPS |
+| Metal / M3 Ultra | Relaxed rounding, one graph, isolated GPU stages, tiled VAE head | 227.215 | 2.1854 | MPS workers |
+
+The native denoiser and text refiner execute on the named GPU backend. Python reference components still provide text encoding/adapter, sampling/guidance and VAE. CUDA sampling remains on CUDA; Metal/Vulkan experimental sampling runs on CPU. The low-memory policies and relaxed-rounding overlay belong to external development runners, not public engine options in this PR. No full BF16 denoiser or BF16 cuBLAS computation override is substituted.
+
+The strict component fixtures pass the original 0.02 relative-RMSE gate on all three backends. Relaxed Metal and Vulkan modes reach 0.02018934 and 0.02041361 respectively, slightly above that gate; these modes require explicit acceptance of numerical drift. The CUDA low-memory mode preserves baseline denoising latents byte for byte; its tiled VAE changes RGB values slightly (mean absolute pixel error 0.09534 on the 0-255 scale, maximum 3). The Metal tiled VAE comparison reproduced identical float RGB for one retained latent, but the isolated mode changes the sampling device and does not promise identical noise across devices. These checks cover one prompt, not broad quality parity.
+
+GPU peaks span loading, validation, warmup, generation and saving, with a target 0.2-second sample interval (observed CUDA median 0.291 seconds); brief peaks can be missed. CUDA uses per-process NVML accounting, including GGML, CUDA workspaces and PyTorch caches. Vulkan uses process DRM fdinfo VRAM + GTT allocation; its CPU companions are excluded from GPU usage. Metal uses process MTLDevice.currentAllocatedSize, including caches; the isolated mode also accounts for sequential worker allocations. These counters and companion placements differ, so compare modes within each system rather than treating absolute totals as equivalent. GPU allocations overlap host RSS on unified-memory systems and must not be added to RSS.
+
+## Exact Metal and Vulkan kernel fusion
+
+The Fabric backend update fuses eligible contiguous F32 -> BF16 -> F32 casts into a single pass, preserving the original BF16 conversion. It rejects retained intermediate outputs, additional readers, unsupported layouts and unsafe source/output overlap. It does not enable relaxed rounding or change quantized weights.
+
+| Backend / system | Before fusion (s) | After fusion (s) | Time reduction | Image comparison |
+| --- | ---: | ---: | ---: | --- |
+| Metal / M3 Ultra | 412.594 | 271.980 | 34.1% | Byte-identical PNG |
+| Vulkan / Radeon 8060S | 320.060 | 306.324 | 4.3% | Byte-identical PNG |
+
+These earlier timing pairs are separate runs from the memory-instrumented table. Eleven regression cases per backend compare fused and unfused results bit for bit, covering rounding ties, random bit patterns, signed zero, subnormals, infinities, NaNs, tail lengths and non-fusion cases. Existing CPU-reference CPY coverage passed 91/91 cases on each backend; all eight strict Q4_K fixtures and both full renders passed. Fabric includes the regression test for static Metal/Vulkan builds. Broader hardware validation and full CI remain separate checks.
+
+CUDA uses the existing fused RoPE operator selected by the graph feature check; this update adds no CUDA kernel. The earlier larger Metal Q4 matmul/epilogue/attention/RoPE patch remains a separate unported candidate and is not included in this update.
