@@ -61,6 +61,19 @@ namespace DFlow {
     // Arithmetic stays F32 between explicit BF16 storage boundaries. In
     // particular, RMSNorm/RoPE/modulation must not silently use F16 rounding.
     inline ggml_tensor* round_bf16(ggml_context* c, ggml_tensor* x) {
+        if (x->type == GGML_TYPE_BF16) {
+            return ggml_cast(c, x, GGML_TYPE_F32);
+        }
+        // Reshaping does not change the already rounded values. Keep the storage
+        // boundary adjacent to its producer so backends can fuse the write.
+        auto source = x;
+        while (source->op == GGML_OP_RESHAPE) {
+            source = source->src[0];
+        }
+        if (x->type == GGML_TYPE_F32 && source->op == GGML_OP_CPY &&
+            source->src[0]->type == GGML_TYPE_BF16 && source->src[1] == source) {
+            return x;
+        }
         return ggml_cast(c, ggml_cast(c, x, GGML_TYPE_BF16), GGML_TYPE_F32);
     }
 
@@ -86,7 +99,7 @@ namespace DFlow {
         Projection(int64_t input, int64_t output, bool bias = true, bool pointwise_conv = false)
             : input_(input), output_(output), bias_(bias), pointwise_conv_(pointwise_conv) {}
 
-        ggml_tensor* forward(ggml_context* c, ggml_tensor* x) {
+        ggml_tensor* forward(ggml_context* c, ggml_tensor* x, ggml_backend_t backend = nullptr) {
             auto w = params.at("weight");
             if (pointwise_conv_) {
                 w = ggml_reshape_2d(c, w, input_, output_);
@@ -94,7 +107,23 @@ namespace DFlow {
             if (w->type == GGML_TYPE_F32) {
                 w = ggml_cast(c, w, GGML_TYPE_BF16);
             }
-            auto y = ggml_mul_mat(c, w, round_bf16(c, x));
+            x              = round_bf16(c, x);
+            ggml_tensor* y = nullptr;
+            // GELU projection epilogues can retain BF16 storage for the next matmul.
+            if (backend != nullptr && w->type == GGML_TYPE_Q4_K && x->op == GGML_OP_CPY &&
+                x->type == GGML_TYPE_F32 && x->src[0]->type == GGML_TYPE_BF16 && x->src[1] == x) {
+                auto stored = x->src[0];
+                if (stored->op == GGML_OP_CPY && stored->src[0]->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(stored->src[0]) == GGML_UNARY_OP_GELU_ERF) {
+                    auto candidate = ggml_mul_mat(c, w, stored);
+                    if (ggml_backend_supports_op(backend, candidate)) {
+                        y = candidate;
+                    }
+                }
+            }
+            if (y == nullptr) {
+                y = ggml_mul_mat(c, w, x);
+            }
             ggml_ext_set_acc_precision(y, GGML_PREC_F32);
             if (bias_) {
                 y = ggml_add(c, y, round_bf16(c, params.at("bias")));
@@ -126,18 +155,19 @@ namespace DFlow {
 
     class TransformerBlock : public GGMLBlock {
         DFlowConfig config_;
+        ggml_backend_t backend_;
 
         ggml_tensor* norm(ggml_context* c, const char* name, ggml_tensor* x, bool bf16 = true) {
             return std::static_pointer_cast<Norm>(blocks.at(name))->forward(c, x, bf16);
         }
 
         ggml_tensor* project(ggml_context* c, const char* name, ggml_tensor* x) {
-            return std::static_pointer_cast<Projection>(blocks.at(name))->forward(c, x);
+            return std::static_pointer_cast<Projection>(blocks.at(name))->forward(c, x, backend_);
         }
 
     public:
-        explicit TransformerBlock(const DFlowConfig& config)
-            : config_(config) {
+        explicit TransformerBlock(const DFlowConfig& config, ggml_backend_t backend = nullptr)
+            : config_(config), backend_(backend) {
             for (auto name : {"attn_norm1", "attn_norm2", "mlp_norm1", "mlp_norm2"})
                 blocks[name] = std::make_shared<Norm>(config.width, config.norm_eps);
             blocks["attn.q_norm"]   = std::make_shared<Norm>(config.head_width, config.norm_eps);
@@ -167,8 +197,15 @@ namespace DFlow {
             auto y     = modulate(norm(c, "attn_norm1", x, image), 0);
             auto qkv   = project(c, "attn.qkv", y);
             auto split = [&](int index) {
+#ifdef SD_GGML_HAS_ROPE_FLUX
+                // RMSNorm and fused RoPE accept the token stride of the QKV view.
+                return ggml_view_4d(c, qkv, config_.head_width, config_.heads, x->ne[1], 1,
+                                    config_.head_width * qkv->nb[0], qkv->nb[1], qkv->nb[2],
+                                    index * config_.width * qkv->nb[0]);
+#else
                 return ggml_reshape_4d(c, slice_channels(c, qkv, index * config_.width, config_.width),
                                        config_.head_width, config_.heads, x->ne[1], 1);
+#endif
             };
 #ifdef SD_GGML_HAS_ROPE_FLUX
             auto q = round_bf16(c, ggml_rope_flux(c, norm(c, "attn.q_norm", split(0)), pe));
@@ -185,6 +222,7 @@ namespace DFlow {
             y = ggml_flash_attn_ext(c, q, ggml_cast(c, k, GGML_TYPE_F16), ggml_cast(c, v, GGML_TYPE_F16),
                                     attention_mask, 1.f / std::sqrt(float(config_.head_width)), 0.f, 0.f);
             ggml_ext_set_acc_precision(y, GGML_PREC_F32);
+            y = round_bf16(c, y);
             y = project(c, "attn.proj_out", ggml_reshape_2d(c, y, config_.width, x->ne[1]));
             x = residual(x, norm(c, "attn_norm2", y), 1);
             y = modulate(norm(c, "mlp_norm1", x, image), 2);
@@ -199,6 +237,7 @@ namespace DFlow {
 
     class Model : public GGMLBlock {
         DFlowConfig config_;
+        ggml_backend_t backend_;
 
         void init_params(ggml_context* c, const String2TensorStorage& weights, const std::string prefix) override {
             params["tail_join.mask_token"] = ggml_new_tensor_2d(c,
@@ -206,7 +245,7 @@ namespace DFlow {
         }
 
         ggml_tensor* project(ggml_context* c, const std::string& name, ggml_tensor* x) {
-            return std::static_pointer_cast<Projection>(blocks.at(name))->forward(c, x);
+            return std::static_pointer_cast<Projection>(blocks.at(name))->forward(c, x, backend_);
         }
 
         ggml_tensor* layers(ggml_context* c, const std::string& stack, int64_t count, ggml_tensor* x, ggml_tensor* time_act, ggml_tensor* pe, float query_scale, ggml_tensor* mask) {
@@ -219,17 +258,17 @@ namespace DFlow {
         }
 
     public:
-        explicit Model(const DFlowConfig& config)
-            : config_(config) {
+        explicit Model(const DFlowConfig& config, ggml_backend_t backend = nullptr)
+            : config_(config), backend_(backend) {
             blocks["patch_embed"]         = std::make_shared<Projection>(config.channels, config.width, true, true);
             blocks["time_embed.proj_in"]  = std::make_shared<Projection>(config.time_width, config.time_hidden);
             blocks["time_embed.proj_out"] = std::make_shared<Projection>(config.time_hidden, config.time_width);
             for (int i = 0; i < 2; ++i)
-                blocks["text_refiner_layers." + std::to_string(i)] = std::make_shared<TransformerBlock>(config);
+                blocks["text_refiner_layers." + std::to_string(i)] = std::make_shared<TransformerBlock>(config, backend);
             for (auto stack : {std::make_pair("prefix", config.prefix_depth), {"middle", config.middle_depth}, {"suffix", config.suffix_depth}}) {
                 for (int64_t i = 0; i < stack.second; ++i) {
                     auto index                                            = std::to_string(i);
-                    blocks[std::string(stack.first) + "_layers." + index] = std::make_shared<TransformerBlock>(config);
+                    blocks[std::string(stack.first) + "_layers." + index] = std::make_shared<TransformerBlock>(config, backend);
                     blocks[std::string(stack.first) + "_adaln." + index]  = std::make_shared<Projection>(config.time_width, 4 * config.width);
                 }
             }
@@ -250,19 +289,25 @@ namespace DFlow {
         // Latents are channel-contiguous [96, H*W], prepared text is [2304,L].
         // The caller supplies the sinusoidal timestep features and centred PE.
         // Prompt emphasis and stochastic THREE_QUARTER routing are not exposed.
-        ggml_tensor* forward(ggml_context* c, ggml_tensor* latents, ggml_tensor* prepared, ggml_tensor* time_features, ggml_tensor* pe, Path path, float query_scale = 1.f, ggml_tensor* suffix_mask = nullptr) {
+        ggml_tensor* forward(ggml_context* c, ggml_tensor* latents, ggml_tensor* prepared, ggml_tensor* time_features, ggml_tensor* pe, Path path, float query_scale = 1.f, ggml_tensor* suffix_mask = nullptr, ggml_tensor* base_mask = nullptr) {
             GGML_ASSERT(latents->ne[0] == config_.channels && prepared->ne[0] == config_.width);
             GGML_ASSERT(latents->ne[2] == 1 && prepared->ne[2] == 1);
+            const auto length = latents->ne[1] + prepared->ne[1];
+            for (auto mask : {base_mask, suffix_mask}) {
+                if (mask != nullptr) {
+                    GGML_ASSERT(mask->ne[0] == length && mask->ne[1] >= length);
+                }
+            }
             auto image          = project(c, "patch_embed", latents);
             auto x              = ggml_concat(c, image, round_bf16(c, prepared), 1);
             auto time           = project(c, "time_embed.proj_in", time_features);
             time                = project(c, "time_embed.proj_out", round_bf16(c, ggml_silu(c, time)));
             time                = round_bf16(c, ggml_silu(c, time));
-            auto prefix         = layers(c, "prefix", config_.prefix_depth, x, time, pe, query_scale, nullptr);
+            auto prefix         = layers(c, "prefix", config_.prefix_depth, x, time, pe, query_scale, base_mask);
             ggml_tensor* middle = nullptr;
             switch (path) {
                 case Path::Full:
-                    middle = layers(c, "middle", config_.middle_depth, prefix, time, pe, query_scale, nullptr);
+                    middle = layers(c, "middle", config_.middle_depth, prefix, time, pe, query_scale, base_mask);
                     break;
                 case Path::Drop:
                     middle = ggml_repeat(c, ggml_cast(c, params.at("tail_join.mask_token"), GGML_TYPE_F32), prefix);
@@ -277,10 +322,8 @@ namespace DFlow {
                 auto skip = project(c, "tail_join.dropped_skip_proj", slice_channels(c, rows, 0, config_.width));
                 x         = round_bf16(c, ggml_add(c, x, skip));
             }
-            if (suffix_mask != nullptr) {
-                GGML_ASSERT(suffix_mask->ne[0] == x->ne[1] && suffix_mask->ne[1] >= x->ne[1]);
-            }
-            x          = layers(c, "suffix", config_.suffix_depth, x, time, pe, query_scale, suffix_mask);
+            // A suffix override includes both the base bias and any caption bias.
+            x          = layers(c, "suffix", config_.suffix_depth, x, time, pe, query_scale, suffix_mask != nullptr ? suffix_mask : base_mask);
             x          = ggml_cont(c, ggml_view_2d(c, x, config_.width, latents->ne[1], x->nb[1], 0));
             x          = std::static_pointer_cast<Norm>(blocks.at("final_norm"))->forward(c, x);
             auto mod   = project(c, "final_modulation", time);

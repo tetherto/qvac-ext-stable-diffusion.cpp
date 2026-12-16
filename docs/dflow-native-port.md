@@ -1,82 +1,87 @@
-# DFlow native denoiser development
+# DFlow 2B v0.7 development component
 
-The initial DFlow implementation is in
-[`src/model/diffusion/dflow.hpp`](../src/model/diffusion/dflow.hpp). It is a
-development component, not a registered text-to-image model. The normal public
-pipeline does not yet support DFlow.
+The native denoiser and text-refiner graph are in
+[`src/model/diffusion/dflow.hpp`](../src/model/diffusion/dflow.hpp).
+The component targets `data-archetype/dflow_2b` v0.7, model revision
+`df87cbeabc1a1e16980614ab74746e4ab1b0e024`. Public model registration and the
+complete native text-to-image pipeline remain unfinished.
 
-The implementation targets `data-archetype/dflow_2b` v0.55, revision
-`8368474e30769cea12dbe2334d951a12fbb0c1fb`.
-It uses the original `denoiser.*` GGUF tensor namespace. Quantized projection
-weights remain Q8_0 or Q4_K in backend storage; norms and other parameters retain
-their stored precision. These are GGUF weight quantizations, not ConvRot W8A8.
+## Graph contract
 
-## Implemented component
+The component uses the original `denoiser.*` GGUF tensor names and preserves
+stored parameter types, including compressed Q4_K projection weights. Arithmetic
+and accumulation use F32 with explicit rounding at the model's BF16 storage
+boundaries. Q4_K describes the weight format; temporary dequantization and
+floating-point arithmetic remain. The validated CUDA configuration leaves
+`GGML_CUDA_CUBLAS_COMPUTE_TYPE` unset.
 
-- Two text-refiner blocks, with an F32 residual stream.
-- The 6-prefix, 18-middle and 6-suffix denoiser blocks.
-- Sandwich RMSNorm, scale-and-tanh-gate modulation, QK normalization, adjacent
-  pair RoPE, dense joint attention and exact-erf GELU MLPs.
-- Timestep projections, 1×1 latent projection, tail join and velocity head.
-- Full and path-drop routing, including an optional suffix attention mask for
-  the path-drop guidance caption bias.
-- Explicit BF16 rounding at the reference model's storage boundaries, with F32
-  arithmetic for normalization, modulation and RoPE.
+`prepare_text` evaluates two text-refiner blocks. `forward` evaluates six prefix,
+eighteen middle and six suffix blocks, with full or path-drop routing. The caller
+supplies adapter output, timestep features, centered adjacent-pair rotary
+matrices and attention masks. The component supports batch one. Prompt emphasis,
+stochastic three-quarter routing and LoRA integration are not exposed.
 
-The graph uses existing GGML operations. On CUDA, attention receives the
-BF16-rounded Q/K/V values, with F16 K/V storage for the existing flash-attention
-kernel and F32 accumulation. This is numerically checked, not bit-identical to
-PyTorch BF16 attention. The cuBLAS quantized matmul route can reconstruct
-temporary F16 weights while retaining the compressed resident weights.
+GGML dimensions list the contiguous axis first:
 
-## Input contract
-
-This first component supports a single sample. GGML shapes list the contiguous
-dimension first:
-
-| Input | Type and shape |
+| Value | Shape and type |
 | --- | --- |
-| Latent tokens | F32 `[96, H*W]`, channel-contiguous, row-major spatial grid |
-| Prepared text | F32 `[2304, L]`, including the learned suffix tokens |
-| Timestep features | F32 `[256, 1]`, sine features followed by cosine features |
-| RoPE matrices | F32 `[2, 2, 64, H*W+L]`, image tokens before text tokens |
-| Optional suffix mask | Contiguous F16 additive mask `[H*W+L, H*W+L]`, keys first; query dimension may be padded larger |
-| Velocity output | F32 `[96, H*W]`, containing the BF16-rounded head output |
+| Latents | F32 `[96, image_tokens]` |
+| Prepared text | F32 `[2304, text_tokens]`, including suffix tokens |
+| Timestep features | F32 `[256, 1]`, sine before cosine |
+| Rotary matrices | F32 `[2, 2, 64, image_tokens + text_tokens]` |
+| Base/register attention mask | Optional F16 `[total_tokens, padded_queries]` |
+| Suffix attention mask | Same shape; includes base/register and caption bias |
+| Velocity | F32 `[96, image_tokens]`, rounded at the head's storage boundary |
 
-`prepare_text` accepts the adapter's F32 text tokens and text-only RoPE matrices.
-`forward` accepts already refined text and applies the complete image denoiser.
-The caller supplies sinusoidal time features, centred positional matrices and
-the optional suffix mask. A per-key `[H*W+L, 1]` bias must be expanded across
-all query rows before it is passed as a suffix mask. Graph inputs must be restored
-before each evaluation; the graph allocator can reuse their buffers after their
-last read.
+Masks are contiguous additive biases: dimension zero addresses keys and dimension
+one addresses queries, which may be padded. Prefix and middle blocks use the
+base mask. Suffix blocks use the suffix override when present, otherwise the
+base mask. A per-key bias must be expanded across queries. Restore graph inputs
+before every evaluation because their buffers can be reused after the last read.
 
-Prompt emphasis, stochastic three-quarter routing, multiple samples and LoRA
-adapters are not exposed by this component. Unsupported paths must not be
-silently mapped to full or path-drop routing.
+## Backend pairing
 
-## Pinned development bases
+The standalone engine on `2026-11-01` can consume GGML from
+`qvac-fabric/temp-12429` through an existing `ggml` target or
+`SD_GGML_SOURCE_DIR`. The existing CMake feature check selects fused RoPE with
+`SD_GGML_HAS_ROPE_FLUX`. That path uses strided Q/K/V views; the generic rotary
+matrix path remains available. This component does not change the bundled GGML
+gitlink or add a new CUDA kernel.
 
-- sd.cpp `2026-11-01`: `e3be5a483a75421df32f44cda787b8baf57d2d9a`.
-- GGML package `2026-11-01#3`: `0e034bf158440e94e4f7952e452a73e5f4127677`.
-- Registry port tree: `f70f99c9255e1d1f600efd720202fccb2f1e357f`.
+The optional backend pointer enables a supported Q4_K/BF16 activation-storage
+projection path. Leaving it null retains the F32 activation interface used for
+CUDA validation. Explicit F32 accumulation remains required. K/V use F16 storage
+for the existing flash-attention implementation.
 
-The package's `#3` is its vcpkg port revision. The source commit comes from that
-port's `REF`; it is also the GGML gitlink in this sd.cpp base. No dependency
-repinning or public C API change is part of this initial component.
+## Validation boundary
 
-## Validation boundary and remaining integration
+The standalone component was built from `2026-11-01` at
+`7698d9346b5f44e7eefc9f0a5992fe54c109a7d7`, using Fabric GGML from `temp-12429`
+at `cf0742e76835824ea3fadf4f6705eb35b43918ef`. Eight real Q4_K fixtures passed
+the 2% relative-RMSE gate on CUDA, Metal and Vulkan, with identical repeated
+outputs. Maximum relative RMSE was 0.01778305, 0.01699691 and 0.01750033,
+respectively. The validated GGUF SHA256 is
+`4eb8749c2e434cb8a4d067a34241509107bf732ab4cba6b7eb173d38a0befb6b`.
 
-A separate local development harness loads the GGUF using the production reader,
-verifies GPU uploads byte for byte, and runs standalone C++ GGML graphs on CUDA against
-explicit reference inputs. Cases cover the text refiner, full denoiser,
-path-drop denoiser and default caption bias at 512 and 768 for BF16/Q8_0/Q4_K.
-The initial tests use one prompt and one midpoint timestep. They establish a
-component baseline; broad numerical/image parity and end-to-end quality remain
-open.
+On 16 December 2026, the external low-memory CUDA harness repeated a 1120x1664,
+50-step, seed-7002 render on an RTX 5090 in 52.354 seconds after warmup. It
+completed 50 full, 50 path-drop and two refiner calls, retained 120 compressed
+Q4_K weight tensors, and reproduced its previous image and latents byte for
+byte. Sampled whole-process GPU memory peaked at 3.014 GiB; sampling can miss
+brief peaks. Timing includes sampling, native denoising, host staging, finite
+checks and VAE decoding; it excludes loading, validation, warmup and PNG saving.
 
-Next integration requires the runner and model registry, the bundled text
-encoder/tokenizer/adapter, dinac3 VAE, resolution-dependent schedule and path-drop
-guidance sampler, and the diffusion-cpp addon contract. Final native image
-timings and memory must be measured after those pieces are connected. Existing
-hybrid PyTorch/GGML image results remain a separate evidence set.
+That memory result depends on the external bridge's one-graph cache, sequential
+model residency and tiled VAE head. Those policies are not implemented by this
+header and are not public engine options. Reference PyTorch CUDA components
+still provide text encoding/adapter, sampling/guidance and dinac3 VAE. This is
+single-image execution evidence, not broad quality parity or a native pipeline
+memory guarantee.
+
+## Integration still required
+
+Remaining work includes the runner/model registry, native text
+encoder/tokenizer/adapter, dinac3 VAE, resolution-dependent scheduling, guidance,
+public image-generation tests and production memory-policy integration. The
+corresponding graph in Fabric is tracked by
+[qvac-fabric PR #762](https://github.com/tetherto/qvac-fabric/pull/762).
